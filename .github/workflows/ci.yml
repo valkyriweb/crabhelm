@@ -49,14 +49,28 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Prepare pinned Pi SDK contract fixture
+      - name: Build and test both real Pi appliances on Linux without a lease
+        env:
+          AGENT_RUN_CACHE_DIR: ${{ runner.temp }}/pi-appliance-cache
         run: |
-          pin="$(node -p 'const p = require("./agent-run/appliances.json").harnesses.pi; p.package + "@" + p.version')"
-          npm install --prefix "$RUNNER_TEMP/pi-context-sdk" --ignore-scripts --no-audit --no-fund --package-lock=false "$pin"
+          set -euo pipefail
+          pin="$(node -p 'require("./agent-run/pi-runtime/package.json").dependencies["@earendil-works/pi-coding-agent"]')"
+          for mode in pi pi-autoresearch; do
+            info="$RUNNER_TEMP/$mode-build.json"
+            root="$RUNNER_TEMP/pi-appliance-$mode"
+            mkdir -p "$root/node"
+            node agent-run/bin/agent-run.mjs appliance build "$mode" > "$info"
+            artifact="$(node -p 'require(process.argv[1]).path' "$info")"
+            digest="$(node -p 'require(process.argv[1]).sha256' "$info")"
+            printf '%s  %s\n' "$digest" "$artifact" | sha256sum -c -
+            tar -xzf "$artifact" -C "$root"
+            tar -xzf "$root/node.tgz" -C "$root/node" --strip-components=1
+            PATH="$root/node/bin:$PATH" bash agent-run/test/pi-runtime-smoke.sh "$root/app" "$pin" "$mode"
+          done
 
       - name: Run full check
         env:
-          AGENT_RUN_PI_TEST_SDK: ${{ runner.temp }}/pi-context-sdk/node_modules/@earendil-works/pi-coding-agent
+          AGENT_RUN_PI_TEST_SDK: ${{ runner.temp }}/pi-appliance-pi/app/node_modules/@earendil-works/pi-coding-agent
           # Disposable service database enables the PostgreSQL integration tests.
           CRABHELM_TEST_POSTGRES_URL: postgresql://crabhelm:crabhelm_test@localhost:5432/crabhelm_test
         run: pnpm check

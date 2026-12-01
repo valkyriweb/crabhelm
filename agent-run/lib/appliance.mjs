@@ -7,11 +7,20 @@ import { fileURLToPath } from "node:url";
 import { childEnv, run } from "./proc.mjs";
 import { quote } from "./shell.mjs";
 import { sshCommand } from "./crabbox.mjs";
+import { PI_CODING_AGENT_PACKAGE, PI_CONTEXT_VERSION } from "./pi-context.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
 export function loadPins(path = join(here, "..", "appliances.json")) {
-  return JSON.parse(readFileSync(path, "utf8"));
+  const pins = JSON.parse(readFileSync(path, "utf8"));
+  for (const spec of Object.values(pins.harnesses)) {
+    if (!spec.piRuntimePin) continue;
+    if (spec.package !== PI_CODING_AGENT_PACKAGE || spec.version !== undefined) {
+      throw new Error("Pi runtime appliance must use the shared exact npm pin");
+    }
+    spec.version = PI_CONTEXT_VERSION;
+  }
+  return pins;
 }
 
 export async function sha256File(path) {
@@ -284,9 +293,14 @@ async function stageInputs({ config, pins, harness, node, runner, log }) {
   const stage = mkdtempSync(join(config.cacheDir, "build-"));
   mkdirSync(join(stage, "app"));
   mkdirSync(join(stage, "tarballs"));
-  writeFileSync(join(stage, "app", "package.json"), appPackageJson(spec));
-  const locked = await runner("npm", ["install", "--package-lock-only", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: join(stage, "app") });
-  if (locked.code !== 0) throw new Error("npm could not resolve " + spec.package + "@" + spec.version + ": " + locked.stderr.trim().split("\n").at(-1));
+  if (spec.piRuntimePin && !spec.additionalPackages) {
+    const root = join(here, "..", "pi-runtime");
+    for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(root, file), join(stage, "app", file));
+  } else {
+    writeFileSync(join(stage, "app", "package.json"), appPackageJson(spec));
+    const locked = await runner("npm", ["install", "--package-lock-only", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: join(stage, "app") });
+    if (locked.code !== 0) throw new Error("npm could not resolve " + spec.package + "@" + spec.version + ": " + locked.stderr.trim().split("\n").at(-1));
+  }
   const lock = JSON.parse(readFileSync(join(stage, "app", "package-lock.json"), "utf8"));
   const packages = boxPackages(lock);
   log.write("agent-run: downloading " + packages.length + " npm tarballs for linux-x64\n");

@@ -15,6 +15,7 @@ import { HARNESSES } from "../lib/harnesses.mjs";
 import { agentRun, applianceInstallCommand, applianceRestoreCommand, remoteApplianceCache, remoteRunScript, sweep, EXIT_INFRA, EXIT_QUEUED } from "../lib/run.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { quote, splitWords } from "../lib/shell.mjs";
+import { PI_CODING_AGENT_PACKAGE, PI_CONTEXT_VERSION } from "../lib/pi-context.mjs";
 
 const sink = () => new Writable({ write(_chunk, _enc, cb) { cb(); } });
 
@@ -28,9 +29,9 @@ test("splitWords reads the quoting crabbox ssh prints", () => {
 
 test("Pi Autoresearch is a versioned opt-in appliance with an isolated extension and skills", () => {
   const pins = loadPins();
-  assert.equal(pins.harnesses.pi.version, "1.5.0", "child context Pi must not change");
+  assert.equal(pins.harnesses.pi.version, PI_CONTEXT_VERSION, "child context Pi must match the verified runtime pin");
   const addon = pins.harnesses["pi-autoresearch"];
-  assert.equal(addon.version, "1.7.0");
+  assert.equal(addon.version, PI_CONTEXT_VERSION);
   assert.deepEqual(addon.additionalPackages, { "pi-autoresearch": "2.0.0" });
   const key = applianceKey(pins, "pi-autoresearch");
   addon.additionalPackages["pi-autoresearch"] = "2.0.1";
@@ -462,7 +463,7 @@ function remoteFixture({ runExit = 0, failUpload = false, cacheHit = false, remo
       const grokConfig = join(args[3], "config/grok/home/.grok/config.toml");
       if (existsSync(grokConfig)) calls.at(-1).grokConfig = readFileSync(grokConfig, "utf8");
       const piContext = join(args[3], "config/pi/context.json");
-      if (existsSync(piContext)) calls.at(-1).piContextFiles = Object.fromEntries(["context.json", "pi-context.mjs", "pi-context-turn.mjs"].map((name) => [name, readFileSync(join(args[3], "config/pi", name), "utf8")]));
+      if (existsSync(piContext)) calls.at(-1).piContextFiles = Object.fromEntries(["context.json", "pi-runtime.json", "pi-context.mjs", "pi-context-turn.mjs"].map((name) => [name, readFileSync(join(args[3], "config/pi", name), "utf8")]));
       const primeConfig = join(args[3], "config/prime/home/.prime/agent/models.json");
       if (existsSync(primeConfig)) calls.at(-1).primeConfig = JSON.parse(readFileSync(primeConfig, "utf8"));
       writeFileSync(args[1], "");
@@ -1059,10 +1060,10 @@ function withPiContext(f, context = { version: 1, systemPrompt: "PRIVATE SYSTEM\
   const file = join(f.dir, "context.json");
   writeFileSync(file, JSON.stringify(context));
   f.options.piContextFile = file;
-  f.deps.pins.harnesses.pi = { package: "@earendil-works/pi-coding-agent", version: "1.5.0", bin: "pi" };
+  f.deps.pins.harnesses.pi = { package: PI_CODING_AGENT_PACKAGE, version: PI_CONTEXT_VERSION, bin: "pi" };
   const index = join(f.deps.config.cacheDir, "appliances", "index.json");
   const entries = JSON.parse(readFileSync(index, "utf8"));
-  writeFileSync(index, JSON.stringify({ ...entries, "pi-1.5.0-node24": entries["pi-1.0.0-node24"] }));
+  writeFileSync(index, JSON.stringify({ ...entries, [applianceKey(f.deps.pins, "pi")]: entries["pi-1.0.0-node24"] }));
   return context;
 }
 
@@ -1072,6 +1073,7 @@ test("Pi child context is staged privately per run, never in the appliance or re
   assert.equal(await agentRun(f.options, f.deps), 0);
   const packed = f.calls.find((c) => c.piContextFiles);
   assert.deepEqual(JSON.parse(packed.piContextFiles["context.json"]), context);
+  assert.equal(JSON.parse(packed.piContextFiles["pi-runtime.json"]).dependencies[PI_CODING_AGENT_PACKAGE], PI_CONTEXT_VERSION);
   assert.match(packed.piContextFiles["pi-context-turn.mjs"], /tools: context.tools/);
   assert.match(packed.piContextFiles["pi-context.mjs"], /validatePiContext/);
   assert.equal(existsSync(packed.args[3]), false, "staging context removed after cleanup");
@@ -1082,7 +1084,7 @@ test("Pi child context is staged privately per run, never in the appliance or re
   assert.ok(!script.includes(context.systemPrompt));
   const receipt = readFileSync(join(f.options.out, "receipt.json"), "utf8");
   assert.ok(!receipt.includes("PRIVATE SYSTEM"));
-  assert.deepEqual(JSON.parse(receipt).piContext, { version: 1, sdkVersion: "1.5.0", tools: ["read"], historyMessages: 0 });
+  assert.deepEqual(JSON.parse(receipt).piContext, { version: 1, sdkVersion: PI_CONTEXT_VERSION, tools: ["read"], historyMessages: 0 });
   assert.deepEqual(f.events, ["mint", "warmup", "revoke", "stop"]);
 });
 

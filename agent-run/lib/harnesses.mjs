@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { quote } from "./shell.mjs";
+import { PI_RUNTIME_MANIFEST } from "./pi-context.mjs";
 
 // Per-harness adapters. Each adapter knows how to run one non-interactive
 // turn locally (today's behaviour) and how to configure the box so the
@@ -56,6 +57,7 @@ const pi = {
       "pi/settings.json": JSON.stringify(settings, null, 2) + "\n",
       ...(piContext ? {
         "pi/context.json": JSON.stringify(piContext) + "\n",
+        "pi/pi-runtime.json": PI_RUNTIME_MANIFEST,
         "pi/pi-context.mjs": readFileSync(new URL("./pi-context.mjs", import.meta.url), "utf8"),
         "pi/pi-context-turn.mjs": readFileSync(new URL("./pi-context-turn.mjs", import.meta.url), "utf8"),
       } : {}),
