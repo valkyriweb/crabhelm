@@ -7,16 +7,18 @@
   "harnesses": {
     "pi": {
       "package": "@earendil-works/pi-coding-agent",
-      "version": "1.5.0",
-      "bin": "pi"
+      "bin": "pi",
+      "piRuntimePin": true,
+      "ignoreScripts": true
     },
     "pi-autoresearch": {
       "package": "@earendil-works/pi-coding-agent",
-      "version": "1.7.0",
       "bin": "pi",
       "additionalPackages": {
         "pi-autoresearch": "2.0.0"
-      }
+      },
+      "piRuntimePin": true,
+      "ignoreScripts": true
     },
     "codex": {
       "package": "@openai/codex",

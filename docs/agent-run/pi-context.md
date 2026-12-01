@@ -30,7 +30,7 @@ This transport does not copy the caller's workspace, cwd, extensions, custom too
 
 ## Enforcement and failure behavior
 
-The adapter uses the appliance's pinned @earendil-works/pi-coding-agent@1.5.0 SDK. The native CLI's --system-prompt is only a preamble and cannot preserve an exact prompt, especially an empty one. The per-run SDK driver uses an empty resource loader, explicit tool names, no custom tools, and in-memory settings with compaction, retries and cache warming disabled. It does not load profile/project extensions, MCP, skills, prompt templates, context files or settings.
+The adapter uses the appliance's exact SDK pinned in `agent-run/pi-runtime/package.json`. The native CLI's --system-prompt is only a preamble and cannot preserve an exact prompt, especially an empty one. The per-run SDK driver uses an empty resource loader, explicit tool names, no custom tools, and in-memory settings with compaction, retries and cache warming disabled. It does not load profile/project extensions, MCP, skills, prompt templates, context files or settings.
 
 The driver restores prior messages through SessionManager. Before every provider request it verifies the actual active tool set against the allow-list. It projects one exact system message with declarations from those actual tools. Pi's execution registry also contains only allowed tools, so an out-of-list model call returns an error rather than executing. The driver checks the installed SDK version before importing it. Unsupported appliance pins fail before resource acquisition.
 
@@ -40,8 +40,10 @@ The context and trusted driver files travel in the private per-run configuration
 
 ## Verification
 
-pnpm agent-run:test runs the dependency-free validation and transport tests. To include the actual pinned-SDK contract locally, set AGENT_RUN_PI_TEST_SDK to an **existing** Pi 1.5.0 package directory. This does not update either installed Pi runtime. CI prepares a separate pinned fixture with install scripts disabled and runs the contract as part of pnpm check.
+pnpm agent-run:test runs the dependency-free validation and transport tests. To include the actual pinned-SDK contract locally, set AGENT_RUN_PI_TEST_SDK to an **existing** Pi package directory matching that manifest. This does not update either installed Pi runtime. CI builds the actual Linux Pi appliance with install scripts disabled and uses its unpacked SDK and runs the contract as part of pnpm check.
 
 The deterministic contract runs only against a loopback HTTP fake API. It checks the serialized system prompt, history, tool declarations and exactly one current prompt across a tool turn. It returns both an allowed read and a forbidden bash call. The test proves that read works when allowed, both calls fail for an empty policy, and forbidden bash never creates its marker file. It also checks that project instructions and saved defaults cannot widen the policy. This is not a live-provider or off-laptop acceptance receipt.
 
 The my-pi hook remains safe-local until a separate hook-enablement change consumes this contract. Reflection acceptance still requires both slices to be merged and installed.
+
+Dependabot proposes newer official Pi releases. Review the pinned SDK wire and tool-policy tests and the two CLI smoke modes before merging. The version check remains exact, even though the approved pin can change.

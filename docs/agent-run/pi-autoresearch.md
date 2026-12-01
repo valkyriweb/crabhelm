@@ -1,8 +1,8 @@
 # Pi Autoresearch on Crabbox
 
-Opt in to the separate Linux x64 appliance with Pi 1.7.0 and
-pi-autoresearch 2.0.0. Standard Pi runs and the restricted Pi child-context
-transport keep their current pins and extension policy. This flag does not
+Opt in to the separate Linux x64 appliance with the exact Pi version from
+`agent-run/pi-runtime/package.json` and pi-autoresearch 2.0.0. Standard Pi runs
+and the restricted child-context transport keep their separate extension policy. This flag does not
 start a loop on its own; the task prompt must request it. The appliance is
 resolved and integrity-checked at build time, not installed from npm on each lease.
 

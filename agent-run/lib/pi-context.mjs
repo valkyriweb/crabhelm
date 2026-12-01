@@ -1,7 +1,12 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 // This transport carries stock Linux Pi tools, not extension tools or replacements.
-export const PI_CONTEXT_VERSION = "1.5.0";
+export const PI_CODING_AGENT_PACKAGE = "@earendil-works/pi-coding-agent";
+const repoPin = new URL("../pi-runtime/package.json", import.meta.url);
+const runPin = new URL("./pi-runtime.json", import.meta.url);
+export const PI_RUNTIME_MANIFEST = readFileSync(existsSync(repoPin) ? repoPin : runPin, "utf8");
+export const PI_CONTEXT_VERSION = JSON.parse(PI_RUNTIME_MANIFEST).dependencies?.[PI_CODING_AGENT_PACKAGE];
+if (!/^\d+\.\d+\.\d+$/.test(PI_CONTEXT_VERSION ?? "")) throw new Error("Pi runtime requires an exact stable version");
 export const PI_CONTEXT_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const finite = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
