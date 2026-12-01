@@ -177,7 +177,9 @@ export function applianceKey(pins, harness) {
   const spec = pins.harnesses[harness];
   if (!spec) throw new Error("no appliance pin for harness " + harness);
   if (spec.artifact) return harness + "-" + spec.version + "-" + spec.platform + "-" + spec.artifact.sha256.slice(0, 12);
-  return harness + "-" + spec.version + "-node" + pins.node.version;
+  const additional = Object.entries(spec.additionalPackages ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const suffix = additional.length ? "-" + createHash("sha256").update(JSON.stringify(additional)).digest("hex").slice(0, 12) : "";
+  return harness + "-" + spec.version + "-node" + pins.node.version + suffix;
 }
 
 // Cached appliance for a harness, verified against the sha256 recorded when
@@ -269,7 +271,7 @@ export function integrityMatches(integrity, bytes) {
 }
 
 function appPackageJson(spec) {
-  return JSON.stringify({ name: "agent-run-appliance", private: true, dependencies: { [spec.package]: spec.version } }, null, 2) + "\n";
+  return JSON.stringify({ name: "agent-run-appliance", private: true, dependencies: { ...spec.additionalPackages, [spec.package]: spec.version } }, null, 2) + "\n";
 }
 
 // Resolve the dependency tree on the laptop (registry metadata only) and
@@ -307,7 +309,7 @@ async function stageInputs({ config, pins, harness, node, runner, log }) {
 
 export function buildScript(pins, harness, workdir, { lockSha256 } = {}) {
   const spec = pins.harnesses[harness];
-  const manifest = JSON.stringify({ harness, package: spec.package, version: spec.version, bin: spec.bin, node: pins.node.version, lockSha256 });
+  const manifest = JSON.stringify({ harness, package: spec.package, version: spec.version, bin: spec.bin, additionalPackages: spec.additionalPackages, node: pins.node.version, lockSha256 });
   return [
     "set -eu",
     "W=" + quote(workdir),
@@ -354,7 +356,7 @@ async function assembleLocally({ stage, pins, harness, lockSha256, partial, runn
   } else if (!existsSync(join(stage, "app", "node_modules", ".bin", spec.bin))) {
     throw new Error("npm ci did not install " + spec.bin);
   }
-  writeFileSync(join(stage, "agent-run-appliance.json"), JSON.stringify({ harness, package: spec.package, version: spec.version, bin: spec.bin, node: pins.node.version, lockSha256, assembled: "laptop" }) + "\n");
+  writeFileSync(join(stage, "agent-run-appliance.json"), JSON.stringify({ harness, package: spec.package, version: spec.version, bin: spec.bin, additionalPackages: spec.additionalPackages, node: pins.node.version, lockSha256, assembled: "laptop" }) + "\n");
   rmSync(cache, { recursive: true, force: true });
   const packed = await runner("tar", ["-czf", partial, "-C", stage, ...parts], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   if (packed.code !== 0) throw new Error("could not pack the appliance");
@@ -495,7 +497,7 @@ async function buildUnlocked({ config, pins, harness, crabbox, log = process.std
     const sha256 = await sha256File(partial);
     const path = join(dir, key + "-" + sha256.slice(0, 12) + ".tgz");
     renameSync(partial, path);
-    const entry = { path, sha256, harness, package: pins.harnesses[harness].package, version: pins.harnesses[harness].version, node: pins.node.version, lockSha256: staged.lockSha256, builtAt: new Date().toISOString(), builtOn };
+    const entry = { path, sha256, harness, package: pins.harnesses[harness].package, version: pins.harnesses[harness].version, additionalPackages: spec.additionalPackages, node: pins.node.version, lockSha256: staged.lockSha256, builtAt: new Date().toISOString(), builtOn };
     await publishIndexEntry(config, key, entry);
     log.write("agent-run: appliance " + key + " sha256=" + sha256 + "\n");
     return { ...entry, key };

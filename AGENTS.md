@@ -11,7 +11,7 @@ This fork holds two things:
 It asks Harbor capacity placement first. On `local` the turn runs on the laptop. On `remote` or `queue` it runs on a Crabbox broker lease.
 
 ```sh
-node agent-run/bin/agent-run.mjs --harness <name> --prompt-file F [--model M] [--thinking T] [--attach FILE]... [--out DIR] [--placement auto|local|remote] [--placement-decision FILE] [--pi-context-file FILE]
+node agent-run/bin/agent-run.mjs --harness <name> --prompt-file F [--model M] [--thinking T] [--attach FILE]... [--out DIR] [--placement auto|local|remote] [--placement-decision FILE] [--pi-context-file FILE] [--pi-autoresearch [--pi-workspace-bundle FILE]]
 node agent-run/bin/agent-run.mjs place --harness <name> [--run-id ID]   # print the placement decision only
 node agent-run/bin/agent-run.mjs appliance build <harness>              # build the pinned harness bundle that leases unpack
 node agent-run/bin/agent-run.mjs sweep                                  # revoke keys left by a killed run
@@ -22,7 +22,7 @@ node agent-run/bin/agent-run.mjs sweep                                  # revoke
 - Defaults (provider `serve`, type `cpu2`, kube context `lue-kube`) and their `AGENT_RUN_*` overrides: `agent-run/lib/config.mjs`.
 - Credentials: agent-run makes one ClawRouter key per run and revokes it when the run ends. Never print, log or store a key. Rules: `docs/agent-run/credentials.md`.
 - Placement contract: `~/Projects/personal/harbor/docs/capacity-placement.md`.
-- Design: `docs/agent-run/design.md`. Pi child context: `docs/agent-run/pi-context.md`.
+- Design: `docs/agent-run/design.md`. Pi child context: `docs/agent-run/pi-context.md`. Opt-in Pi Autoresearch: `docs/agent-run/pi-autoresearch.md`.
 
 ## Commands
 
