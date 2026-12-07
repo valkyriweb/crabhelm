@@ -36,6 +36,7 @@ export class Crabbox {
       "warmup", ...this.#providerArgs(), "--type", c.crabboxType, "--class", "standard", "--slug", slug,
       ...(leaseId ? ["--lease-id", leaseId] : []),
       ...(c.crabboxProvider === "serve" && c.crabboxMachine ? ["--serve-machine", c.crabboxMachine] : []),
+      ...(c.serveLane ? ["--arch", c.serveLane.arch, "--serve-fallback="] : []),
       "--idle-timeout", c.leaseIdleTimeout, "--ttl", c.leaseTtl,
     ], { cwd: this.#cwd, stdout: "capture", stderr: "capture", onSpawn: (child) => {
       onSpawn?.(child);

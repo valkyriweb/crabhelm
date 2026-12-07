@@ -143,7 +143,7 @@ For pull-based fleet health, set `CRABHELM_PROMETHEUS=on` and request `GET /metr
 node agent-run/bin/agent-run.mjs --harness pi --prompt-file task.md --out ./out
 ```
 
-Usage, exit codes and fork rules: [`AGENTS.md`](AGENTS.md). Design: [`docs/agent-run/design.md`](docs/agent-run/design.md).
+Usage, exit codes and fork rules: [`AGENTS.md`](AGENTS.md). Design: [`docs/agent-run/design.md`](docs/agent-run/design.md). To donate or target a Herdr lane, see [Crabbox Serve lanes](docs/agent-run/serve-lanes.md).
 
 ## Interactive coding workspaces (fork only)
 
