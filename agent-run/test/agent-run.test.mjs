@@ -343,6 +343,52 @@ test("warmup retains failure classification and lease parsing without printing r
   assert.equal(output, "agent-run: crabbox leased cbx_1 slug=s\n");
 });
 
+test("warmup classifies lease state loss and SSH timeout without leaking raw diagnostics", async () => {
+  const secret = "CLAWROUTER_API_KEY=clawrouter-live-fixture-key";
+  for (const [stderrLine, wantMessage] of [
+    [
+      "lease cbx_54db5fb3c6ad became failed while waiting for SSH; another process may have released it " + secret,
+      "crabbox warmup failed (exit 5): lease became failed while waiting for SSH",
+    ],
+    [
+      "lease cbx_54db5fb3c6ad disappeared while waiting for SSH; " + secret,
+      "crabbox warmup failed (exit 5): lease disappeared while waiting for SSH",
+    ],
+    [
+      "timed out waiting for SSH on cbx_54db5fb3c6ad during bootstrap probe=transport cause=deadline_exceeded authentication=unknown; " + secret,
+      "crabbox warmup failed (exit 5): timed out waiting for SSH during bootstrap (probe=transport)",
+    ],
+  ]) {
+    const box = new Crabbox(loadConfig({}), {
+      runner: (_command, _args, options) => run(process.execPath, ["-e", `
+        process.stderr.write("leased cbx_54db5fb3c6ad slug=s server=0 type=cpu4 ip=cbx_54db5fb3c6ad via coordinator\\n");
+        process.stderr.write(${JSON.stringify(stderrLine)} + "\\n");
+        process.exitCode = 5;
+      `], options),
+    });
+    let output = "";
+    const log = new Writable({ write(chunk, _enc, done) { output += chunk; done(); } });
+    await assert.rejects(box.warmup("s", log), { message: wantMessage, capacity: false, leaseId: "cbx_54db5fb3c6ad" });
+    assert.doesNotMatch(output, /clawrouter-live-fixture-key/);
+  }
+});
+
+test("agentRun preserves leaseId and safe warmup failure reason in receipt.json when warmup fails after leasing", async () => {
+  const err = new Error("crabbox warmup failed (exit 5): lease became failed while waiting for SSH");
+  err.capacity = false;
+  err.leaseId = "cbx_54db5fb3c6ad";
+  const fixture = remoteFixture({ warmupError: err });
+  try {
+    const code = await agentRun(fixture.options, fixture.deps);
+    assert.equal(code, EXIT_INFRA);
+    const receipt = JSON.parse(readFileSync(join(fixture.options.out, "receipt.json"), "utf8"));
+    assert.equal(receipt.target.leaseId, "cbx_54db5fb3c6ad");
+    assert.equal(receipt.error, "crabbox warmup failed (exit 5): lease became failed while waiting for SSH");
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
 test("sweep leaves other hosts' keys alone and revokes only a dead local run", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "agent-run-sweep-"));
   mkdirSync(join(stateDir, "locks"));

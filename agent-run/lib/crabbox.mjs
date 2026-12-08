@@ -46,7 +46,8 @@ export class Crabbox {
     const leased = /leased (\S+) slug=(\S+)/.exec(text);
     if (result.code !== 0 || !leased) {
       const capacity = /serve_capacity_unavailable|awaiting-capacity/.test(text);
-      const error = new Error("crabbox warmup failed (exit " + result.code + ")" + (capacity ? ": no broker capacity" : ""));
+      const reason = classifyWarmupFailure(text, capacity);
+      const error = new Error("crabbox warmup failed (exit " + result.code + ")" + (reason ? ": " + reason : ""));
       error.capacity = capacity;
       error.leaseId = leased?.[1];
       throw error;
@@ -97,4 +98,23 @@ export function withServeProxy(argv, proxyCommand) {
 export function sshCommand(baseArgv, { options = [], remote }) {
   const destination = baseArgv.at(-1);
   return [...baseArgv.slice(1, -1), ...options, destination, ...(remote ? [remote] : [])];
+}
+
+// Allowlisted non-secret failure classification from crabbox warmup output.
+// Never echo raw stderr so credentials or environment values cannot leak.
+function classifyWarmupFailure(text, capacity) {
+  if (capacity) return "no broker capacity";
+  const leaseState = /lease \S+ (became ([a-z0-9_-]+)|disappeared) while waiting for SSH/i.exec(text);
+  if (leaseState) {
+    return leaseState[2]
+      ? "lease became " + leaseState[2].toLowerCase() + " while waiting for SSH"
+      : "lease disappeared while waiting for SSH";
+  }
+  const sshTimeout = /timed out waiting for SSH on \S+ during ([a-z0-9 _-]+?)(?: probe=([a-z0-9_-]+))?(?: cause=| authentication=| ports=|;|$)/i.exec(text);
+  if (sshTimeout) {
+    const phase = sshTimeout[1].trim();
+    const probe = sshTimeout[2];
+    return "timed out waiting for SSH during " + phase + (probe ? " (probe=" + probe + ")" : "");
+  }
+  return "";
 }
