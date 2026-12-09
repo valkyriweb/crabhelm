@@ -364,6 +364,10 @@ test("warmup classifies lease state loss and SSH timeout without leaking raw dia
       "crabbox warmup failed (exit 5): timed out waiting for SSH during bootstrap (probe=transport)",
     ],
     [
+      "timed out waiting for SSH on cbx_54db5fb3c6ad during bootstrap probe=transport\nnext diagnostic line " + secret,
+      "crabbox warmup failed (exit 5): timed out waiting for SSH during bootstrap (probe=transport)",
+    ],
+    [
       "timed out waiting for SSH on cbx_54db5fb3c6ad during " + secretToken + " probe=" + secretToken + " cause=deadline_exceeded",
       "crabbox warmup failed (exit 5): timed out waiting for SSH",
     ],
@@ -379,6 +383,24 @@ test("warmup classifies lease state loss and SSH timeout without leaking raw dia
     const log = new Writable({ write(chunk, _enc, done) { output += chunk; done(); } });
     await assert.rejects(box.warmup("s", log), { message: wantMessage, capacity: false, leaseId: "cbx_54db5fb3c6ad" });
     assert.doesNotMatch(output, /clawrouter-live-fixture-key/);
+  }
+  // Reject non-lease or mismatched-slug lines such as "released ..." or secret tokens.
+  for (const bogusLine of [
+    "released cbx_other slug=s",
+    "leased clawrouter-live-fixture-key slug=s",
+    "leased cbx_other slug=wrong-slug",
+  ]) {
+    const box = new Crabbox(loadConfig({}), {
+      runner: (_command, _args, options) => run(process.execPath, ["-e", `
+        process.stderr.write(${JSON.stringify(bogusLine)} + "\\n");
+        process.exitCode = 5;
+      `], options),
+    });
+    await assert.rejects(box.warmup("s", sink()), (err) => {
+      assert.equal(err.leaseId, undefined);
+      assert.equal(err.message, "crabbox warmup failed (exit 5)");
+      return true;
+    });
   }
 });
 
