@@ -344,11 +344,16 @@ test("warmup retains failure classification and lease parsing without printing r
 });
 
 test("warmup classifies lease state loss and SSH timeout without leaking raw diagnostics", async () => {
-  const secret = "CLAWROUTER_API_KEY=clawrouter-live-fixture-key";
+  const secretToken = "clawrouter-live-fixture-key";
+  const secret = "CLAWROUTER_API_KEY=" + secretToken;
   for (const [stderrLine, wantMessage] of [
     [
       "lease cbx_54db5fb3c6ad became failed while waiting for SSH; another process may have released it " + secret,
       "crabbox warmup failed (exit 5): lease became failed while waiting for SSH",
+    ],
+    [
+      "lease cbx_54db5fb3c6ad became " + secretToken + " while waiting for SSH",
+      "crabbox warmup failed (exit 5): lease state changed while waiting for SSH",
     ],
     [
       "lease cbx_54db5fb3c6ad disappeared while waiting for SSH; " + secret,
@@ -357,6 +362,10 @@ test("warmup classifies lease state loss and SSH timeout without leaking raw dia
     [
       "timed out waiting for SSH on cbx_54db5fb3c6ad during bootstrap probe=transport cause=deadline_exceeded authentication=unknown; " + secret,
       "crabbox warmup failed (exit 5): timed out waiting for SSH during bootstrap (probe=transport)",
+    ],
+    [
+      "timed out waiting for SSH on cbx_54db5fb3c6ad during " + secretToken + " probe=" + secretToken + " cause=deadline_exceeded",
+      "crabbox warmup failed (exit 5): timed out waiting for SSH",
     ],
   ]) {
     const box = new Crabbox(loadConfig({}), {

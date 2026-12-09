@@ -100,21 +100,29 @@ export function sshCommand(baseArgv, { options = [], remote }) {
   return [...baseArgv.slice(1, -1), ...options, destination, ...(remote ? [remote] : [])];
 }
 
+const KNOWN_LEASE_STATES = new Set(["failed", "released", "expired", "stopped", "terminated", "canceled", "cancelled"]);
+const KNOWN_SSH_PHASES = new Set(["bootstrap", "before sync", "before command", "tailscale metadata", "workspace owner", "native runtime transport", "windows openssh"]);
+const KNOWN_SSH_PROBES = new Set(["transport", "readiness", "auth", "tcp"]);
+
 // Allowlisted non-secret failure classification from crabbox warmup output.
-// Never echo raw stderr so credentials or environment values cannot leak.
+// Never echo raw stderr or unrecognized tokens so credentials cannot leak.
 function classifyWarmupFailure(text, capacity) {
   if (capacity) return "no broker capacity";
-  const leaseState = /lease \S+ (became ([a-z0-9_-]+)|disappeared) while waiting for SSH/i.exec(text);
+  const leaseState = /lease \S+ (became (\S+)|disappeared) while waiting for SSH/i.exec(text);
   if (leaseState) {
-    return leaseState[2]
-      ? "lease became " + leaseState[2].toLowerCase() + " while waiting for SSH"
-      : "lease disappeared while waiting for SSH";
+    if (!leaseState[2]) return "lease disappeared while waiting for SSH";
+    const normalized = leaseState[2].toLowerCase();
+    return KNOWN_LEASE_STATES.has(normalized)
+      ? "lease became " + normalized + " while waiting for SSH"
+      : "lease state changed while waiting for SSH";
   }
-  const sshTimeout = /timed out waiting for SSH on \S+ during ([a-z0-9 _-]+?)(?: probe=([a-z0-9_-]+))?(?: cause=| authentication=| ports=|;|$)/i.exec(text);
+  const sshTimeout = /timed out waiting for SSH on \S+ during ([a-z0-9 _-]+?)(?: probe=(\S+))?(?: cause=| authentication=| ports=|;|$)/i.exec(text);
   if (sshTimeout) {
-    const phase = sshTimeout[1].trim();
-    const probe = sshTimeout[2];
-    return "timed out waiting for SSH during " + phase + (probe ? " (probe=" + probe + ")" : "");
+    const phase = sshTimeout[1].trim().toLowerCase();
+    const probe = sshTimeout[2]?.toLowerCase();
+    const safePhase = KNOWN_SSH_PHASES.has(phase) ? " during " + phase : "";
+    const safeProbe = probe && KNOWN_SSH_PROBES.has(probe) ? " (probe=" + probe + ")" : "";
+    return "timed out waiting for SSH" + safePhase + safeProbe;
   }
   return "";
 }
