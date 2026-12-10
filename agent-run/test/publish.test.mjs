@@ -218,3 +218,27 @@ test("lease credential check: every credential kind is caught and no value is pr
   assert.equal(r.code, 1);
   assert.match(r.out, /FOUND git-credential-helper/);
 });
+
+test("lease-check parses the script output and fails closed", async () => {
+  const { parseCheckOutput, leaseCheck } = await import("../lib/lease-check.mjs");
+  assert.equal(parseCheckOutput("ok env:GH_TOKEN\ninfo gh-binary-absent\nRESULT clean\n").clean, true);
+  assert.equal(parseCheckOutput("FOUND env:GH_TOKEN\nRESULT credentials-present\n").clean, false);
+  assert.equal(parseCheckOutput("ok env:GH_TOKEN\n").clean, false, "no RESULT line means not proven clean");
+
+  const calls = [];
+  const crabbox = {
+    warmup: async (slug) => { calls.push("warmup"); return { leaseId: "cbx_1", slug }; },
+    sshArgv: async () => ["ssh", "-i", "k", "crabbox@cbx_1"],
+    stop: async () => { calls.push("stop"); return { stopped: true }; },
+  };
+  const script = readFileSync(SCRIPT, "utf8");
+  const runner = async (cmd, args, options) => {
+    calls.push(cmd);
+    assert.equal(options.input, script, "only the check script is sent");
+    assert.equal(args.at(-1), "sh -s");
+    return { code: 0, stdout: "ok env:GH_TOKEN\nRESULT clean\n", stderr: "" };
+  };
+  const report = await leaseCheck({ crabboxProvider: "serve", crabboxType: "cpu2", commandTimeoutMs: 1000 }, { crabbox, runner, log: silent });
+  assert.equal(report.clean, true);
+  assert.deepEqual(calls, ["warmup", "ssh", "stop"]);
+});

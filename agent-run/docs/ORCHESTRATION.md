@@ -136,6 +136,60 @@ The baseline must exist before editing. `git add -N` includes new files in
 the diff. Review the downloaded patch, then use `git apply --check` locally
 before applying it. No commit, push or GitHub credential on the lease is needed.
 
+### Publishing the patch (gateway step)
+
+Publication happens on the control host, never on the lease. This is the same
+setup as OpenClaw's gateway `github_publish`: the lease returns the patch, the
+host pushes. See the [ADR](../../docs/agent-run/adr-gateway-publish.md).
+
+```sh
+node agent-run/bin/agent-run.mjs publish \
+  --run-dir ./results/pi \           # or --patch FILE, or --lease ID [--results-root DIR]
+  --repo valkyriweb/crabhelm --base main --branch agent/my-change \
+  --title "Fix the thing" --body-file pr-body.md
+```
+
+The host needs `git` and a `gh` login with write access to the target repo.
+`--run-dir` reads `out/changes.patch` and `receipt.json` (it refuses a run that
+did not exit 0 with downloaded results) and records `publish.json` beside them.
+The command:
+
+1. refuses, without pushing (exit 5, JSON on stdout), a missing, empty,
+   symlinked or over-5 MB patch; one that fails `git apply --check` against the
+   base; one whose added lines match a secret pattern (private keys, GitHub,
+   AWS, Slack, API-key and JWT shapes, credential URLs, `password = "..."`) or
+   that adds a credential-shaped file (`.env`, `id_rsa`, `*.pem`, ...); and one
+   that touches `.github/` (CI would run with repository secrets). Findings
+   name a rule and a line, never the matched text. `--allow-finding RULE`
+   overrides a rule you have checked by hand (`ci-config-path`, ...).
+2. applies the patch to a fresh worktree of a cached bare mirror
+   (`~/.cache/agent-run/publish/`) at the base branch tip;
+3. commits one commit and pushes it with a one-shot credential helper
+   (`git -c credential.helper= -c credential.helper='!gh auth git-credential'`),
+   with global and system git config disabled and prompts off. It never forces.
+   `credentialConfigPersisted` in the report proves nothing was written to
+   the repo config;
+4. opens a **draft** PR with `gh pr create --draft`, or reuses the open PR for
+   that branch.
+
+Rerunning with the same branch and patch reports `unchanged`. If the branch
+exists with different content the command stops (exit 5, `branch-exists`);
+`--update` then adds a fast-forward commit. `--dry-run` runs every check and
+builds the commit but pushes nothing. It never merges.
+
+### Checking that a lease holds no GitHub credential
+
+```sh
+node agent-run/bin/agent-run.mjs lease-check [--network]
+```
+
+Leases a fresh machine, runs `agent-run/lib/lease-credential-check.sh` on it
+over ssh, prints a JSON report and stops the lease. Exit 0: no `GH_TOKEN`,
+`GITHUB_TOKEN`, `gh` config, `.git-credentials`, `.netrc`, SSH private key or
+agent, or git credential helper (and, with `--network`, an unauthenticated
+read of a private repo fails). Exit 1: something was found; the report names
+it but never prints a value.
+
 ## Limits
 
 - The host's SSH connection is required throughout; this is not detached job
