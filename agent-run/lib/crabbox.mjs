@@ -43,12 +43,14 @@ export class Crabbox {
       watchProgress(child.stderr);
     } });
     const text = result.stdout + "\n" + result.stderr;
-    const leased = /leased (\S+) slug=(\S+)/.exec(text);
+    const leased = /^leased (\S+) slug=(\S+)/m.exec(text);
+    const validLeaseId = leased && leased[2] === slug && SAFE_LEASE_ID.test(leased[1]) ? leased[1] : undefined;
     if (result.code !== 0 || !leased) {
       const capacity = /serve_capacity_unavailable|awaiting-capacity/.test(text);
-      const error = new Error("crabbox warmup failed (exit " + result.code + ")" + (capacity ? ": no broker capacity" : ""));
+      const reason = classifyWarmupFailure(text, capacity);
+      const error = new Error("crabbox warmup failed (exit " + result.code + ")" + (reason ? ": " + reason : ""));
       error.capacity = capacity;
-      error.leaseId = leased?.[1];
+      error.leaseId = validLeaseId;
       throw error;
     }
     return { leaseId: leased[1], slug: leased[2] };
@@ -97,4 +99,32 @@ export function withServeProxy(argv, proxyCommand) {
 export function sshCommand(baseArgv, { options = [], remote }) {
   const destination = baseArgv.at(-1);
   return [...baseArgv.slice(1, -1), ...options, destination, ...(remote ? [remote] : [])];
+}
+
+const SAFE_LEASE_ID = /^cbx_[a-z0-9_-]+$/i;
+const KNOWN_LEASE_STATES = new Set(["failed", "released", "expired", "stopped", "terminated", "canceled", "cancelled"]);
+const KNOWN_SSH_PHASES = new Set(["bootstrap", "before sync", "before command", "tailscale metadata", "workspace owner", "native runtime transport", "windows openssh"]);
+const KNOWN_SSH_PROBES = new Set(["transport", "readiness", "auth", "tcp"]);
+
+// Allowlisted non-secret failure classification from crabbox warmup output.
+// Never echo raw stderr or unrecognized tokens so credentials cannot leak.
+function classifyWarmupFailure(text, capacity) {
+  if (capacity) return "no broker capacity";
+  const leaseState = /lease \S+ (became (\S+)|disappeared) while waiting for SSH/im.exec(text);
+  if (leaseState) {
+    if (!leaseState[2]) return "lease disappeared while waiting for SSH";
+    const normalized = leaseState[2].toLowerCase();
+    return KNOWN_LEASE_STATES.has(normalized)
+      ? "lease became " + normalized + " while waiting for SSH"
+      : "lease state changed while waiting for SSH";
+  }
+  const sshTimeout = /timed out waiting for SSH on \S+ during ([a-z0-9 _-]+?)(?: probe=(\S+))?(?: cause=| authentication=| ports=|;|$)/im.exec(text);
+  if (sshTimeout) {
+    const phase = sshTimeout[1].trim().toLowerCase();
+    const probe = sshTimeout[2]?.toLowerCase();
+    const safePhase = KNOWN_SSH_PHASES.has(phase) ? " during " + phase : "";
+    const safeProbe = probe && KNOWN_SSH_PROBES.has(probe) ? " (probe=" + probe + ")" : "";
+    return "timed out waiting for SSH" + safePhase + safeProbe;
+  }
+  return "";
 }

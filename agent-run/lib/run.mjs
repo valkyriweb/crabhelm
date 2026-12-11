@@ -350,6 +350,10 @@ export async function agentRun(options, deps = {}) {
       receipt.queueReceiptRemoved = true;
     }
   } catch (error) {
+    if (typeof error?.leaseId === "string" && /^cbx_[a-z0-9_-]+$/i.test(error.leaseId) && receipt.target && typeof receipt.target === "object" && !receipt.target.leaseId) {
+      receipt.target.leaseId = error.leaseId;
+      receipt.target.requestedMachine ??= config.crabboxMachine ?? null;
+    }
     const message = String(error?.message ?? error);
     receipt.error = message;
     log.write("agent-run: " + message + "\n");
