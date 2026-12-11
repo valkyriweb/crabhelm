@@ -8,7 +8,7 @@ Credential scheme: [credentials.md](credentials.md) (Luke's standing approval, d
 `agent-run --harness <h> --prompt-file F [--model M] [--thinking T] [--attach P..] [--out DIR]` runs one non-interactive harness turn.
 It asks Harbor capacity placement first. On `local` it runs the harness on the laptop. On `remote` or `queue` it runs the harness on a Crabbox broker lease without asking anyone.
 `agent-run place --harness <h> [--run-id ID]` prints the placement decision without running a harness. Pass that JSON file later with `--placement-decision FILE` to reuse the decision and avoid a second capacity check.
-It returns the harness exit code, streams stdout and stderr, and writes the session files plus `receipt.json` into `--out`.
+It returns the harness exit code, streams stdout and stderr, and writes reports, session files and `receipt.json` into `--out`. See the [dispatch runbook](../../agent-run/docs/ORCHESTRATION.md) for donor selection, result paths and patch return.
 
 ## Where it lives
 
@@ -25,9 +25,9 @@ agent-run ──placement──▶ harbor-capacity-placement.mjs --kind agent
    │ remote/queue
    ├─ mint per-run key ──▶ kubectl exec deploy/clawrouter (admin token stays in the pod env)
    ├─ crabbox warmup --provider serve --type cpu2 (coordinator admits the lease)
-   ├─ ssh: upload appliance tgz + inputs (sha256 checked on the box)
+   ├─ ssh: upload inputs; restore the appliance tgz from the lease cache, else upload it (sha256 checked on the box)
    ├─ ssh -R 127.0.0.1:18789 → clawrouter-lue.tail59faed.ts.net:8789 ; run harness, stream output
-   ├─ ssh: tar the session dir back into --out
+   ├─ ssh: tar reports and sessions back into --out
    └─ finally: revoke key (in-pod) ▸ prove revoked ▸ crabbox stop ▸ write receipt.json
 ```
 
@@ -63,7 +63,7 @@ Each run streams the cached tarball over SSH; the box checks the sha256 before i
 | Harness | Box config written per run (key only from env) |
 |---|---|
 | pi | `models.json` provider `clawrouter`, `baseUrl http://127.0.0.1:18789`, `api anthropic-messages`, `apiKey CLAWROUTER_API_KEY`; `pi -p` |
-| codex | fresh `CODEX_HOME` with `config.toml`: `model_provider clawrouter`, `base_url http://127.0.0.1:18789/v1`, `env_key CLAWROUTER_API_KEY`, `wire_api responses`; `codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox` (the lease is a disposable container; Codex's own sandbox needs Landlock and seccomp, which rootless broker containers do not reliably provide). The rollout under `$CODEX_HOME/sessions` and the last message are copied back. |
+| codex | fresh `CODEX_HOME` with `config.toml`: `model_provider clawrouter`, `base_url http://127.0.0.1:18789/v1`, `env_key CLAWROUTER_API_KEY`, `wire_api responses`, `supports_websockets true`; `codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox` (the lease is a disposable container; Codex's own sandbox needs Landlock and seccomp, which rootless broker containers do not reliably provide). Codex prefers WebSocket and owns session-scoped HTTP/SSE fallback when the upgrade is unavailable or stream retries are exhausted. Incomplete responses may be retried after text deltas; this is not an exactly-once transport guarantee. The rollout under `$CODEX_HOME/sessions` and the last message are copied back. |
 | claude | `CLAUDE_CONFIG_DIR` per run, `ANTHROPIC_BASE_URL http://127.0.0.1:18789`, `ANTHROPIC_API_KEY` set from `CLAWROUTER_API_KEY` (sent as `x-api-key`, which ClawRouter accepts); `claude -p --bare --dangerously-skip-permissions`, prompt on stdin. The pin sets `ignoreScripts` and `entry`: the postinstall only copies the native binary over a stub, so the laptop links `bin/claude` to that binary instead. Project transcripts are copied back. |
 | rusty | Pinned rustyd 0.1.5 Linux x86_64 release artifact; rustyd print uses the Responses transport through the forwarded ClawRouter endpoint, an env-backed per-run OPENAI_API_KEY, and an isolated no-tools profile; session JSONL is returned under --out/session. |
 | grok | Pinned Grok CLI 1.0.78 Linux x86_64 binary; isolated `GROK_HOME`; custom model uses Chat Completions at `http://127.0.0.1:18789/v1` and env-backed `XAI_API_KEY`; session database is returned under --out/session. |
@@ -81,7 +81,7 @@ Exit codes: the harness's own code; 75 queued without capacity; 3 agent-run infr
 All remote work runs inside one `try/finally` with SIGINT and SIGTERM handlers: revoke the key, check that it is revoked, then `crabbox stop`.
 Each lease has `--idle-timeout 75m --ttl 90m`, so a lease left by a killed agent-run ends within 75 minutes.
 The idle timeout is the run budget, not a short keepalive window: on serve leases a raw SSH session closes at the lease's idle timeout even while `crabbox heartbeat` refreshes the lease (observed 2026-11-06 with a 3-minute timeout).
-Keys have no expiry in ClawRouter, so every agent-run first runs a sweep: it revokes any enabled `agentrun_*` device whose local run lock is gone.
+Keys have no expiry in ClawRouter, so every agent-run first runs a sweep: it revokes an enabled `agentrun_*` device only when its local run lock identifies a dead process. Keys without a local ownership record may belong to another control host and are left alone.
 
 ## Pi Agent tool and Workflow hook
 

@@ -2,7 +2,7 @@
 // agent-run: run one non-interactive harness turn, on the laptop when Harbor
 // placement says local, otherwise on a Crabbox lease with a per-run
 // ClawRouter key that is revoked when the run ends. It never asks a person.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -11,6 +11,8 @@ import { ClawRouterAdmin, newKeyName } from "../lib/clawrouter.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { Crabbox } from "../lib/crabbox.mjs";
 import { HARNESSES, PLANNED } from "../lib/harnesses.mjs";
+import { leaseCheck } from "../lib/lease-check.mjs";
+import { EXIT_REFUSED, publish, Refused, writeReport } from "../lib/publish.mjs";
 import { agentRun, EXIT_INFRA, placement, sweep } from "../lib/run.mjs";
 
 const USAGE = [
@@ -19,12 +21,44 @@ const USAGE = [
   "  agent-run place --harness <name> [--run-id ID]",
   "  agent-run appliance build <harness>",
   "  agent-run sweep",
+  "  agent-run publish (--patch FILE | --run-dir DIR | --lease ID [--results-root DIR]) --repo OWNER/NAME --base BRANCH --branch NEW --title T [--body TEXT | --body-file F] [--update] [--dry-run] [--allow-finding RULE]...",
+  "  agent-run lease-check [--network]",
   "",
   "Harnesses: " + Object.keys(HARNESSES).join(", ") + (PLANNED.length ? " (planned: " + PLANNED.join(", ") + ")" : "") + ".",
   "Placement auto asks harbor-capacity-placement.mjs; queue and remote run on a Crabbox broker lease.",
   "The place command exits 0 with the decision JSON, or 2 if the check fails; --placement-decision reuses that decision.",
   "Exit: the harness exit code; 75 no capacity; 3 agent-run failure; 4 key revocation not proven.",
+  "publish applies a lease's changes.patch on this host and opens a draft PR (exit 5: refused, nothing pushed). lease-check exits 1 if a fresh lease holds a GitHub credential.",
 ].join("\n");
+
+async function publishCommand(args) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      patch: { type: "string" }, "run-dir": { type: "string" }, lease: { type: "string" }, "results-root": { type: "string" },
+      repo: { type: "string" }, base: { type: "string" }, branch: { type: "string" }, title: { type: "string" },
+      body: { type: "string" }, "body-file": { type: "string" }, update: { type: "boolean" }, "dry-run": { type: "boolean" },
+      "allow-finding": { type: "string", multiple: true }, "lease-id": { type: "string" },
+    },
+  });
+  try {
+    const body = values["body-file"] ? readFileSync(values["body-file"], "utf8") : values.body;
+    const report = await publish({
+      patch: values.patch, runDir: values["run-dir"], lease: values.lease, resultsRoot: values["results-root"], leaseId: values["lease-id"],
+      repo: values.repo, base: values.base, branch: values.branch, title: values.title, body,
+      update: values.update, dryRun: values["dry-run"], allowFindings: values["allow-finding"] ?? [],
+    });
+    const dir = values["run-dir"];
+    if (dir) writeReport(dir, report);
+    console.log(JSON.stringify(report, null, 2));
+    return 0;
+  } catch (error) {
+    if (!(error instanceof Refused)) throw error;
+    console.log(JSON.stringify({ status: "refused", code: error.code, message: error.message, ...error.details }, null, 2));
+    console.error("agent-run publish: refused (" + error.code + "): " + error.message);
+    return error.code === "usage" ? 2 : EXIT_REFUSED;
+  }
+}
 
 async function main(argv) {
   const config = loadConfig();
@@ -72,6 +106,13 @@ async function main(argv) {
       rmSync(stage, { recursive: true, force: true });
     }
     return 0;
+  }
+  if (argv[0] === "publish") return publishCommand(argv.slice(1));
+  if (argv[0] === "lease-check") {
+    const { values } = parseArgs({ args: argv.slice(1), options: { network: { type: "boolean" } } });
+    const report = await leaseCheck(config, { network: values.network });
+    console.log(JSON.stringify(report, null, 2));
+    return report.clean ? 0 : 1;
   }
   if (argv[0] === "sweep") {
     const revoked = await sweep(config, new ClawRouterAdmin(config));

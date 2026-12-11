@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
 import { applianceKey, boxPackages, buildAppliance, integrityMatches } from "../lib/appliance.mjs";
 import { ClawRouterAdmin, IN_POD_SCRIPT, newKeyName } from "../lib/clawrouter.mjs";
 import { Crabbox, sshCommand } from "../lib/crabbox.mjs";
-import { childEnv } from "../lib/proc.mjs";
+import { childEnv, run } from "../lib/proc.mjs";
 import { HARNESSES } from "../lib/harnesses.mjs";
-import { agentRun, EXIT_INFRA, EXIT_QUEUED } from "../lib/run.mjs";
+import { agentRun, applianceInstallCommand, applianceRestoreCommand, remoteApplianceCache, sweep, EXIT_INFRA, EXIT_QUEUED } from "../lib/run.mjs";
+import { loadConfig } from "../lib/config.mjs";
 import { quote, splitWords } from "../lib/shell.mjs";
 
 const sink = () => new Writable({ write(_chunk, _enc, cb) { cb(); } });
@@ -211,6 +213,47 @@ test("mint sends only the sha256 of the secret to the pod", async () => {
   assert.ok(argv.includes(createHash("sha256").update(secret).digest("hex")));
 });
 
+// Runs the real in-pod script with fetch stubbed; returns the PUT body text.
+function podPutBody(extraArgs) {
+  const stub = "globalThis.fetch = async (url, init) => { if (init.method === 'PUT') process.stderr.write('BODY:' + init.body + '\\n'); "
+    + "return new Response(JSON.stringify({ credentials: [] }), { status: 200 }); };";
+  const result = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(stub), "--input-type=module", "-e", IN_POD_SCRIPT,
+    "put", "agentrun_test_000009", "a".repeat(64), ...extraArgs], { env: { ...process.env, CLAWROUTER_ADMIN_TOKEN: "t" }, encoding: "utf8" });
+  const line = result.stderr.split("\n").find((l) => l.startsWith("BODY:"));
+  return { body: line?.slice(5), stdout: result.stdout, status: result.status };
+}
+
+test("without AGENT_RUN_OPENAI_GRANT the mint argv and body are unchanged", async () => {
+  assert.equal(podPutBody([]).body, JSON.stringify({
+    secretSha256: "a".repeat(64), providers: ["openai", "anthropic", "xai"], tenantId: "default",
+    tokenRole: "service", retainRequestContent: false,
+  }));
+  const pod = fakePod();
+  await new ClawRouterAdmin(loadConfig({ HOME: "/h" }), { runner: pod.runner }).mint("agentrun_test_000010");
+  const tail = pod.calls[0].slice(pod.calls[0].indexOf(IN_POD_SCRIPT) + 1);
+  assert.equal(tail.length, 3);
+});
+
+test("AGENT_RUN_OPENAI_GRANT limits the minted key to that OpenAI grant", async () => {
+  const body = JSON.parse(podPutBody(["openai_work"]).body);
+  assert.deepEqual(body.grantRouting, { eligibleGrants: { openai: ["openai_work"] } });
+  const pod = fakePod();
+  await new ClawRouterAdmin(loadConfig({ HOME: "/h", AGENT_RUN_OPENAI_GRANT: "openai_work" }), { runner: pod.runner }).mint("agentrun_test_000011");
+  assert.equal(pod.calls[0].at(-1), "openai_work");
+});
+
+test("an invalid OpenAI grant reference is refused before and inside the pod", async () => {
+  for (const bad of ["", "a/b", "x\u0001y", "z".repeat(257)]) {
+    assert.throws(() => loadConfig({ HOME: "/h", AGENT_RUN_OPENAI_GRANT: bad }), /token reference/);
+    await assert.rejects(new ClawRouterAdmin({ openaiGrant: bad }, { runner: fakePod().runner }).mint("agentrun_test_000012"), /invalid openai grant/);
+  }
+  for (const bad of [null, false, 0]) await assert.rejects(new ClawRouterAdmin({ openaiGrant: bad }, { runner: fakePod().runner }).mint("agentrun_test_000013"), /invalid openai grant/);
+  assert.equal(loadConfig({ HOME: "/h", AGENT_RUN_OPENAI_GRANT: "openai-primary" }).openaiGrant, "openai-primary");
+  const refused = podPutBody(["bad/ref"]);
+  assert.equal(refused.body, undefined);
+  assert.match(refused.stdout, /invalid openai grant/);
+});
+
 test("a mint whose reply fails still revokes the key", async () => {
   const pod = fakePod();
   const runner = async (command, args) => {
@@ -247,7 +290,150 @@ test("the Pi box config drops the laptop key and reads the per-run key from the 
   assert.ok(!files["pi/models.json"].includes("laptop-secret"));
 });
 
-function remoteFixture({ runExit = 0, failUpload = false, warmupError, stopResult = { stopped: true, exitCode: 0, lease: "cbx_1" }, afterMint } = {}) {
+test("Pi converts Codex OAuth models to API-key Responses without changing other transports", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-run-pi-auth-"));
+  const modelsFile = join(dir, "models.json");
+  for (const api of ["anthropic-messages", "openai-codex-responses"]) {
+    writeFileSync(modelsFile, JSON.stringify({ providers: { clawrouter: {
+      baseUrl: "http://router:8798", api, apiKey: "laptop-secret",
+      models: [
+        { id: "inherited" },
+        { id: "astra", api: "openai-codex-responses", baseUrl: "http://router:8798/v1" },
+        { id: "astra-no-url", api: "openai-codex-responses" },
+        { id: "n-sol", api: "openai-responses", baseUrl: "http://router:8798/v1" },
+        { id: "claude", api: "anthropic-messages" },
+      ],
+    } } }));
+    const files = HARNESSES.pi.remoteConfig({ config: { piModelsFile: modelsFile, piProvider: "clawrouter" }, remoteBaseUrl: "http://127.0.0.1:18789" });
+    const p = JSON.parse(files["pi/models.json"]).providers.clawrouter;
+    assert.equal(p.api, api === "openai-codex-responses" ? "openai-responses" : api);
+    for (const m of p.models.slice(1, 4)) {
+      assert.equal(m.api, "openai-responses");
+      assert.equal(m.baseUrl, "http://127.0.0.1:18789/v1");
+    }
+    assert.equal(p.models[4].api, "anthropic-messages");
+    assert.equal(p.models[0].api, api === "openai-codex-responses" ? "openai-responses" : undefined);
+    assert.equal(p.apiKey, "$CLAWROUTER_API_KEY");
+    assert.ok(!files["pi/models.json"].includes("laptop-secret"));
+  }
+});
+
+test("warmup requests standard capacity and the selected donor", async () => {
+  const box = new Crabbox({ crabboxProvider: "serve", crabboxType: "cpu2", crabboxMachine: "safe-donor", leaseIdleTimeout: "75m", leaseTtl: "90m" }, {
+    runner: async (command, args) => {
+      assert.equal(command, "crabbox");
+      assert.deepEqual(args, ["warmup", "--provider", "serve", "--type", "cpu2", "--class", "standard", "--slug", "s", "--serve-machine", "safe-donor", "--idle-timeout", "75m", "--ttl", "90m"]);
+      return { code: 0, stdout: "leased cbx_1 slug=s", stderr: "" };
+    },
+  });
+  assert.equal((await box.warmup("s", sink())).leaseId, "cbx_1");
+});
+
+test("warmup retains failure classification and lease parsing without printing raw diagnostics", async () => {
+  const box = new Crabbox(loadConfig({}), {
+    runner: (_command, _args, options) => run(process.execPath, ["-e", String.raw`
+      process.stdout.write("leased cbx_1 slug=s\n");
+      process.stderr.write("serve_capacity_unavailable CLAWROUTER_API_KEY=clawrouter-live-fixture-key\n");
+      process.exitCode = 1;
+    `], options),
+  });
+  let output = "";
+  const log = new Writable({ write(chunk, _enc, done) { output += chunk; done(); } });
+  await assert.rejects(box.warmup("s", log), { message: "crabbox warmup failed (exit 1): no broker capacity", capacity: true, leaseId: "cbx_1" });
+  assert.equal(output, "agent-run: crabbox leased cbx_1 slug=s\n");
+});
+
+test("warmup classifies lease state loss and SSH timeout without leaking raw diagnostics", async () => {
+  const secretToken = "clawrouter-live-fixture-key";
+  const secret = "CLAWROUTER_API_KEY=" + secretToken;
+  for (const [stderrLine, wantMessage] of [
+    [
+      "lease cbx_54db5fb3c6ad became failed while waiting for SSH; another process may have released it " + secret,
+      "crabbox warmup failed (exit 5): lease became failed while waiting for SSH",
+    ],
+    [
+      "lease cbx_54db5fb3c6ad became " + secretToken + " while waiting for SSH",
+      "crabbox warmup failed (exit 5): lease state changed while waiting for SSH",
+    ],
+    [
+      "lease cbx_54db5fb3c6ad disappeared while waiting for SSH; " + secret,
+      "crabbox warmup failed (exit 5): lease disappeared while waiting for SSH",
+    ],
+    [
+      "timed out waiting for SSH on cbx_54db5fb3c6ad during bootstrap probe=transport cause=deadline_exceeded authentication=unknown; " + secret,
+      "crabbox warmup failed (exit 5): timed out waiting for SSH during bootstrap (probe=transport)",
+    ],
+    [
+      "timed out waiting for SSH on cbx_54db5fb3c6ad during bootstrap probe=transport\nnext diagnostic line " + secret,
+      "crabbox warmup failed (exit 5): timed out waiting for SSH during bootstrap (probe=transport)",
+    ],
+    [
+      "timed out waiting for SSH on cbx_54db5fb3c6ad during " + secretToken + " probe=" + secretToken + " cause=deadline_exceeded",
+      "crabbox warmup failed (exit 5): timed out waiting for SSH",
+    ],
+  ]) {
+    const box = new Crabbox(loadConfig({}), {
+      runner: (_command, _args, options) => run(process.execPath, ["-e", `
+        process.stderr.write("leased cbx_54db5fb3c6ad slug=s server=0 type=cpu4 ip=cbx_54db5fb3c6ad via coordinator\\n");
+        process.stderr.write(${JSON.stringify(stderrLine)} + "\\n");
+        process.exitCode = 5;
+      `], options),
+    });
+    let output = "";
+    const log = new Writable({ write(chunk, _enc, done) { output += chunk; done(); } });
+    await assert.rejects(box.warmup("s", log), { message: wantMessage, capacity: false, leaseId: "cbx_54db5fb3c6ad" });
+    assert.doesNotMatch(output, /clawrouter-live-fixture-key/);
+  }
+  // Reject non-lease or mismatched-slug lines such as "released ..." or secret tokens.
+  for (const bogusLine of [
+    "released cbx_other slug=s",
+    "leased clawrouter-live-fixture-key slug=s",
+    "leased cbx_other slug=wrong-slug",
+  ]) {
+    const box = new Crabbox(loadConfig({}), {
+      runner: (_command, _args, options) => run(process.execPath, ["-e", `
+        process.stderr.write(${JSON.stringify(bogusLine)} + "\\n");
+        process.exitCode = 5;
+      `], options),
+    });
+    await assert.rejects(box.warmup("s", sink()), (err) => {
+      assert.equal(err.leaseId, undefined);
+      assert.equal(err.message, "crabbox warmup failed (exit 5)");
+      return true;
+    });
+  }
+});
+
+test("agentRun preserves leaseId and safe warmup failure reason in receipt.json when warmup fails after leasing", async () => {
+  const err = new Error("crabbox warmup failed (exit 5): lease became failed while waiting for SSH");
+  err.capacity = false;
+  err.leaseId = "cbx_54db5fb3c6ad";
+  const fixture = remoteFixture({ warmupError: err });
+  try {
+    const code = await agentRun(fixture.options, fixture.deps);
+    assert.equal(code, EXIT_INFRA);
+    const receipt = JSON.parse(readFileSync(join(fixture.options.out, "receipt.json"), "utf8"));
+    assert.equal(receipt.target.leaseId, "cbx_54db5fb3c6ad");
+    assert.equal(receipt.error, "crabbox warmup failed (exit 5): lease became failed while waiting for SSH");
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test("sweep leaves other hosts' keys alone and revokes only a dead local run", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "agent-run-sweep-"));
+  mkdirSync(join(stateDir, "locks"));
+  writeFileSync(join(stateDir, "locks/agentrun_live.json"), JSON.stringify({ pid: process.pid }));
+  writeFileSync(join(stateDir, "locks/agentrun_dead.json"), JSON.stringify({ pid: 2147483647 }));
+  const revoked = [];
+  await sweep({ stateDir }, {
+    list: async () => ["agentrun_live", "agentrun_dead", "agentrun_otherhost"].map(credentialId => ({ credentialId, enabled: true })),
+    revoke: async name => revoked.push(name),
+  }, sink());
+  assert.deepEqual(revoked, ["agentrun_dead"]);
+});
+
+function remoteFixture({ runExit = 0, failUpload = false, cacheHit = false, remoteToolCache = ".cache/crabbox-tools", warmupError, stopResult = { stopped: true, exitCode: 0, lease: "cbx_1" }, afterMint } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agent-run-flow-"));
   const cacheDir = join(dir, "cache");
   mkdirSync(join(cacheDir, "appliances"), { recursive: true });
@@ -262,7 +448,8 @@ function remoteFixture({ runExit = 0, failUpload = false, warmupError, stopResul
   writeFileSync(join(dir, "prompt.md"), "say hi");
   const config = {
     cacheDir, stateDir: join(dir, "state"), piModelsFile: modelsFile, piProvider: "clawrouter",
-    routerOrigin: "http://router.example:8789", remotePort: 18789, crabboxProvider: "serve", crabboxType: "cpu2",
+    routerOrigin: "http://router.example:8789", remotePort: 18789, crabboxProvider: "serve", crabboxType: "cpu2", commandTimeoutMs: 12345,
+    remoteToolCache,
   };
   const events = [];
   const pod = fakePod();
@@ -280,7 +467,7 @@ function remoteFixture({ runExit = 0, failUpload = false, warmupError, stopResul
   };
   const calls = [];
   const runner = async (command, args, options = {}) => {
-    calls.push({ command, args, input: typeof options.input === "string" ? options.input : undefined, env: options.env });
+    calls.push({ command, args, input: typeof options.input === "string" ? options.input : undefined, env: options.env, timeoutMs: options.timeoutMs });
     if (command === "tar" && args[0] === "-czf") {
       const inputDir = join(args[3], "inputs");
       if (existsSync(join(inputDir, "BOOTSTRAP.md"))) {
@@ -303,6 +490,7 @@ function remoteFixture({ runExit = 0, failUpload = false, warmupError, stopResul
     const remote = args.at(-1) ?? "";
     if (command === "ssh" && remote.startsWith("mkdir") && failUpload) return { code: 255, stdout: "", stderr: "" };
     if (command === "ssh" && remote === "bash -s") return { code: runExit, stdout: "", stderr: "" };
+    if (command === "ssh" && remote.includes("rc=1; if [ -f ")) return { code: 0, stdout: "agent-run-appliance-cache=" + (cacheHit ? "hit" : "miss") + "\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
   const fixture = {
@@ -316,6 +504,83 @@ function remoteFixture({ runExit = 0, failUpload = false, warmupError, stopResul
   };
   return fixture;
 }
+
+test("remote warmup logs complete allowlisted progress before exit and still cleans up the lease", { timeout: 10000 }, async ({ signal }) => {
+  const fixture = remoteFixture();
+  const input = new PassThrough();
+  const { promise: leaseWritten, resolve: observeLease } = Promise.withResolvers();
+  let output = "";
+  let beforeLease;
+  let atLease;
+  let warmupChild;
+  let stoppedSlug;
+  fixture.deps.log = new Writable({ write(chunk, _enc, done) { output += chunk; done(); } });
+  fixture.deps.crabbox = new Crabbox(fixture.deps.config, {
+    runner: async (command, args, options) => {
+      assert.equal(command, "crabbox");
+      if (args[0] === "ssh") return { code: 0, stdout: "ssh -p 22 u@cbx_1\n", stderr: "" };
+      if (args[0] === "stop") {
+        fixture.events.push("stop");
+        stoppedSlug = args.at(-1);
+        return { code: 0, stdout: "released lease=cbx_1\n", stderr: "" };
+      }
+      assert.equal(args[0], "warmup");
+      fixture.events.push("warmup");
+      const slug = args[args.indexOf("--slug") + 1];
+      return run(process.execPath, ["-e", String.raw`
+        process.stdout.write("lea");
+        process.stdin.once("data", () => {
+          process.stdout.write("sed cbx_1 slug=" + process.argv[1] + "\n");
+          process.stdout.write("CLAWROUTER_API_KEY=clawrouter-live-fixture-key\ndebug waiting for SSH\n");
+          process.stderr.write("HOME=/private/workspace\nwaiting for SSH\nwarmup complete");
+        });
+        process.stdin.resume();
+      `, slug], {
+        ...options, input,
+        onSpawn(child) {
+          options.onSpawn(child);
+          warmupChild = child;
+          let raw = "";
+          child.stdout.on("data", (chunk) => {
+            raw += chunk;
+            if (raw === "lea") {
+              beforeLease = output;
+              input.write("finish line\n");
+            }
+            if (raw.endsWith("debug waiting for SSH\n")) {
+              atLease = output;
+              observeLease();
+            }
+          });
+        },
+      });
+    },
+  });
+  const running = agentRun(fixture.options, fixture.deps);
+  try {
+    await Promise.race([leaseWritten, running.then(() => assert.fail("warmup already ended")), once(signal, "abort").then(() => { throw signal.reason; })]);
+    assert.doesNotMatch(beforeLease, /agent-run: crabbox /);
+    assert.match(atLease, /agent-run: crabbox leased cbx_1 slug=\S+\n/);
+    assert.equal(warmupChild.exitCode, null);
+    assert.equal(warmupChild.signalCode, null);
+    assert.deepEqual(fixture.events, ["mint", "warmup"]);
+    input.end();
+    assert.equal(await running, 0);
+    const receipt = JSON.parse(readFileSync(join(fixture.options.out, "receipt.json"), "utf8"));
+    assert.equal(receipt.target.leaseId, "cbx_1");
+    assert.equal(stoppedSlug, receipt.target.slug);
+    assert.deepEqual(receipt.target.cleanup, { stopped: true, exitCode: 0, lease: "cbx_1" });
+    assert.deepEqual(fixture.events, ["mint", "warmup", "revoke", "stop"]);
+    assert.deepEqual(output.split("\n").filter((line) => line.startsWith("agent-run: crabbox ")).sort(), [
+      "agent-run: crabbox leased cbx_1 slug=" + receipt.target.slug,
+      "agent-run: crabbox waiting for SSH",
+      "agent-run: crabbox warmup complete",
+    ]);
+  } finally {
+    input.end();
+    try { await running; } finally { rmSync(fixture.dir, { recursive: true, force: true }); }
+  }
+});
 
 test("agent-run place prints the capacity decision and treats queued placement as a successful lookup", () => {
   const dir = mkdtempSync(join(tmpdir(), "agent-run-place-"));
@@ -397,6 +662,51 @@ test("a precomputed queue decision skips placement and removes its queue receipt
   assert.equal(JSON.parse(readFileSync(join(f.options.out, "receipt.json"), "utf8")).queueReceiptRemoved, true);
 });
 
+test("remote results include reports and session files under --out", async () => {
+  const f = remoteFixture();
+  const source = join(f.dir, "remote-out");
+  mkdirSync(join(source, "out"), { recursive: true });
+  mkdirSync(join(source, "session"));
+  writeFileSync(join(source, "out", "changes.patch"), "diff evidence");
+  writeFileSync(join(source, "session", "last-message.md"), "done");
+  const runner = f.deps.runner;
+  f.deps.runner = async (command, args, options) => {
+    if (command === "ssh" && args.at(-1).startsWith("tar -czf")) {
+      assert.match(args.at(-1), /\/out'? \.$/);
+      options.stdout.write(execFileSync("tar", ["-czf", "-", "-C", source, "."]));
+      return { code: 0 };
+    }
+    if (command === "tar" && args[0] === "-xzf") {
+      execFileSync(command, args);
+      return { code: 0 };
+    }
+    return runner(command, args, options);
+  };
+  assert.equal(await agentRun(f.options, f.deps), 0);
+  assert.equal(readFileSync(join(f.options.out, "out/changes.patch"), "utf8"), "diff evidence");
+  assert.equal(readFileSync(join(f.options.out, "session/last-message.md"), "utf8"), "done");
+  const script = f.calls.find(c => c.args.at(-1) === "bash -s").input;
+  assert.ok(script.includes('export AGENT_RUN_OUT_DIR="$W/out/out"'));
+  assert.ok(script.includes('ln -s "$W/out/out" "$W/inputs/out"'));
+  assert.equal(JSON.parse(readFileSync(join(f.options.out, "receipt.json"))).resultsDownloaded, true);
+});
+
+test("a failed result download or extraction fails a successful run and still cleans up", async () => {
+  for (const fail of ["ssh", "tar"]) {
+    const f = remoteFixture();
+    const runner = f.deps.runner;
+    f.deps.runner = async (command, args, options) => {
+      if (command === fail && (args.at(-1).startsWith("tar -czf") || args[0] === "-xzf")) return { code: 1 };
+      return runner(command, args, options);
+    };
+    assert.equal(await agentRun(f.options, f.deps), EXIT_INFRA);
+    const receipt = JSON.parse(readFileSync(join(f.options.out, "receipt.json")));
+    assert.equal(receipt.resultsDownloaded, false);
+    assert.equal(receipt.key.revokeProof.ok, true);
+    assert.equal(receipt.target.cleanup.stopped, true);
+  }
+});
+
 test("a signal skips session download and proceeds to cleanup", async () => {
   const f = remoteFixture();
   const runner = f.deps.runner;
@@ -407,8 +717,158 @@ test("a signal skips session download and proceeds to cleanup", async () => {
   };
   assert.equal(await agentRun(f.options, f.deps), 0);
   assert.deepEqual(f.events, ["mint", "warmup", "revoke", "stop"]);
-  assert.equal(f.calls.filter((call) => call.command === "ssh").length, 3);
+  assert.equal(f.calls.filter((call) => call.command === "ssh").length, 4);
   assert.equal(JSON.parse(readFileSync(join(f.options.out, "receipt.json"), "utf8")).sessionDownloaded, false);
+});
+
+test("failed revocation and uncertain mint retain ownership for the next sweep", async () => {
+  for (const failure of ["revoke", "mint"]) {
+    const f = remoteFixture();
+    if (failure === "revoke") {
+      f.deps.admin.revokeAndProve = async () => ({ ok: false, revoked: false, listEnabled: true });
+    } else {
+      const mint = f.deps.admin.mint;
+      f.deps.admin.mint = async name => {
+        await mint(name);
+        throw new Error("mint reply and rollback failed");
+      };
+    }
+    assert.notEqual(await agentRun(f.options, f.deps), 0);
+    const receipt = JSON.parse(readFileSync(join(f.options.out, "receipt.json")));
+    const lock = join(f.deps.config.stateDir, "locks", receipt.runId + ".json");
+    assert.ok(JSON.parse(readFileSync(lock)).finishedAt);
+    assert.deepEqual(await sweep(f.deps.config, f.deps.admin, sink()), [receipt.runId]);
+    assert.equal(existsSync(lock), false);
+    assert.equal((await f.deps.admin.list()).find(c => c.credentialId === receipt.runId).enabled, false);
+  }
+});
+
+const isUpload = (call) => call.command === "ssh" && call.args.at(-1).includes("cat > ");
+const isRestore = (call) => call.command === "ssh" && call.args.at(-1).includes("rc=1; if [ -f ");
+
+test("an appliance in the lease cache is checked on a private copy and not uploaded", async () => {
+  const f = remoteFixture({ cacheHit: true });
+  assert.equal(await agentRun(f.options, f.deps), 0);
+  assert.equal(f.calls.filter(isUpload).length, 0);
+  const sha256 = createHash("sha256").update("appliance").digest("hex");
+  const remote = f.calls.find(isRestore).args.at(-1);
+  const entry = '"$HOME/.cache/crabbox-tools/agent-run/' + sha256 + '.tgz"';
+  const copied = remote.indexOf("[ -f " + entry + " ] && [ ! -L " + entry + " ] && timeout 120 head -c 9 " + entry + " > ");
+  const checked = remote.indexOf("sha256sum -c");
+  const unpacked = remote.indexOf("tar -xzf");
+  assert.ok(copied >= 0 && copied < checked && checked < unpacked, remote);
+  assert.match(remote, new RegExp("echo '" + sha256 + "  /tmp/agentrun-[^']+/appl\\.tgz' \\| sha256sum -c"));
+  const receipt = JSON.parse(readFileSync(join(f.options.out, "receipt.json"), "utf8"));
+  assert.equal(receipt.appliance.cache, "hit");
+  assert.equal(receipt.appliance.verifiedOnBox, true);
+  assert.equal(receipt.appliance.upload, undefined);
+});
+
+test("a cache miss uploads, checks the upload, then stores it only where a cache exists", async () => {
+  const f = remoteFixture();
+  assert.equal(await agentRun(f.options, f.deps), 0);
+  const sha256 = createHash("sha256").update("appliance").digest("hex");
+  const remote = f.calls.find(isUpload).args.at(-1);
+  const checked = remote.indexOf("sha256sum -c");
+  const stored = remote.indexOf('mv -f "$t" "$HOME/.cache/crabbox-tools/agent-run/' + sha256 + '.tgz"');
+  assert.ok(remote.includes('t=$(mktemp "$HOME/.cache/crabbox-tools/agent-run/.' + sha256 + '.XXXXXX") || exit 0'), remote);
+  assert.ok(checked >= 0 && checked < stored, remote);
+  assert.ok(remote.includes('if [ -d "$HOME/.cache/crabbox-tools" ] && [ -w "$HOME/.cache/crabbox-tools" ]; then'), remote);
+  const receipt = JSON.parse(readFileSync(join(f.options.out, "receipt.json"), "utf8"));
+  assert.equal(receipt.appliance.cache, "miss");
+  assert.equal(receipt.appliance.upload.bytes, 9);
+});
+
+test("a failed cache lookup falls back to the upload", async () => {
+  const f = remoteFixture();
+  const runner = f.deps.runner;
+  f.deps.runner = async (command, args, options) => {
+    const result = await runner(command, args, options);
+    return isRestore({ command, args }) ? { code: 255, stdout: "agent-run-appliance-cache=hit\n", stderr: "" } : result;
+  };
+  assert.equal(await agentRun(f.options, f.deps), 0);
+  assert.equal(f.calls.filter(isUpload).length, 1);
+});
+
+test("the lease cache can be turned off and rejects paths outside the remote home", async () => {
+  const f = remoteFixture({ remoteToolCache: null });
+  assert.equal(await agentRun(f.options, f.deps), 0);
+  assert.equal(f.calls.filter(isRestore).length, 0);
+  assert.ok(!f.calls.find(isUpload).args.at(-1).includes("crabbox-tools"));
+  assert.equal(JSON.parse(readFileSync(join(f.options.out, "receipt.json"), "utf8")).appliance.cache, "off");
+  assert.equal(loadConfig({ HOME: "/h", AGENT_RUN_REMOTE_TOOL_CACHE: "off" }).remoteToolCache, undefined);
+  assert.equal(loadConfig({ HOME: "/h" }).remoteToolCache, ".cache/crabbox-tools");
+  const sha256 = "a".repeat(64);
+  for (const bad of ["/abs", "../up", "a/../b", "a b", "$(id)", "a/"]) assert.throws(() => remoteApplianceCache({ remoteToolCache: bad }, sha256), /AGENT_RUN_REMOTE_TOOL_CACHE/);
+  assert.throws(() => remoteApplianceCache({ remoteToolCache: "ok" }, "nothex"), /sha256/);
+});
+
+test("the lease cache commands store, restore and reject a changed file in a real shell", { skip: spawnSync("sh", ["-c", "command -v sha256sum"]).status !== 0 }, () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-run-cache-"));
+  const source = join(home, "src");
+  mkdirSync(source);
+  writeFileSync(join(source, "bin.txt"), "harness");
+  const tgz = join(home, "appliance.tgz");
+  execFileSync("tar", ["-czf", tgz, "-C", source, "bin.txt"]);
+  const sha256 = createHash("sha256").update(readFileSync(tgz)).digest("hex");
+  const bytes = statSync(tgz).size;
+  const cache = remoteApplianceCache({ remoteToolCache: ".cache/crabbox-tools" }, sha256);
+  const cached = join(home, ".cache/crabbox-tools/agent-run", sha256 + ".tgz");
+  const sh = (command, input) => spawnSync("sh", ["-c", command], { input, env: { PATH: process.env.PATH, HOME: home }, encoding: "utf8" });
+  const work = (name) => join(home, name);
+
+  assert.equal(sh(applianceInstallCommand(work("no-cache"), sha256, cache), readFileSync(tgz)).status, 0);
+  assert.equal(readFileSync(join(work("no-cache"), "appl/bin.txt"), "utf8"), "harness");
+  assert.ok(!existsSync(join(home, ".cache")), "no cache directory is created where the provider mounted none");
+  assert.match(sh(applianceRestoreCommand(work("cold"), sha256, cache, bytes)).stdout, /=miss\n$/);
+  assert.ok(!existsSync(join(work("cold"), "appl")));
+
+  mkdirSync(join(home, ".cache/crabbox-tools"), { recursive: true });
+  assert.equal(sh(applianceInstallCommand(work("first"), sha256, cache), readFileSync(tgz)).status, 0);
+  assert.deepEqual(readFileSync(cached), readFileSync(tgz));
+  const hit = sh(applianceRestoreCommand(work("second"), sha256, cache, bytes));
+  assert.equal(hit.stdout, "agent-run-appliance-cache=hit\n");
+  assert.equal(readFileSync(join(work("second"), "appl/bin.txt"), "utf8"), "harness");
+  assert.ok(!existsSync(join(work("second"), "appl.tgz")));
+
+  assert.notEqual(sh(applianceInstallCommand(work("bad-upload"), sha256, cache), "not the appliance").status, 0);
+  assert.ok(!existsSync(join(work("bad-upload"), "appl/bin.txt")));
+  assert.deepEqual(readFileSync(cached), readFileSync(tgz), "a failed upload does not replace the cached file");
+
+  writeFileSync(cached, "swapped by another lease");
+  const changed = sh(applianceRestoreCommand(work("third"), sha256, cache, bytes));
+  assert.equal(changed.stdout, "agent-run-appliance-cache=miss\n");
+  assert.ok(!existsSync(join(work("third"), "appl")) && !existsSync(join(work("third"), "appl.tgz")));
+
+  // A pipe in the entry's place would block a plain copy until a writer came.
+  rmSync(cached);
+  assert.equal(spawnSync("mkfifo", [cached]).status, 0);
+  const pipe = spawnSync("sh", ["-c", applianceRestoreCommand(work("pipe"), sha256, cache, bytes)], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
+  assert.equal(pipe.status, 0, "the restore returns: " + pipe.signal);
+  assert.equal(pipe.stdout, "agent-run-appliance-cache=miss\n");
+  // An entry longer than the appliance is cut at the appliance's size, then fails the check.
+  rmSync(cached);
+  writeFileSync(cached, Buffer.concat([readFileSync(tgz), Buffer.alloc(4096)]));
+  assert.equal(sh(applianceRestoreCommand(work("long"), sha256, cache, bytes)).stdout, "agent-run-appliance-cache=hit\n");
+  writeFileSync(cached, Buffer.alloc(bytes + 4096, 1));
+  assert.equal(sh(applianceRestoreCommand(work("endless"), sha256, cache, bytes)).stdout, "agent-run-appliance-cache=miss\n");
+  assert.equal(statSync(cached).size, bytes + 4096);
+  writeFileSync(cached, readFileSync(tgz));
+
+  // Another lease can leave anything in the shared directory. A store that
+  // cannot work must not fail the run, and a directory in the file's place is replaced.
+  rmSync(cached);
+  mkdirSync(join(cached, "trap"), { recursive: true });
+  assert.equal(sh(applianceInstallCommand(work("dir-in-place"), sha256, cache), readFileSync(tgz)).status, 0);
+  assert.equal(readFileSync(join(work("dir-in-place"), "appl/bin.txt"), "utf8"), "harness");
+  assert.deepEqual(readFileSync(cached), readFileSync(tgz));
+  rmSync(join(home, ".cache/crabbox-tools/agent-run"), { recursive: true });
+  writeFileSync(join(home, ".cache/crabbox-tools/agent-run"), "not a directory");
+  const blocked = sh(applianceInstallCommand(work("blocked-store"), sha256, cache), readFileSync(tgz));
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(readFileSync(join(work("blocked-store"), "appl/bin.txt"), "utf8"), "harness");
+  assert.equal(readFileSync(join(home, ".cache/crabbox-tools/agent-run"), "utf8"), "not a directory");
+  assert.equal(readdirSync(join(home, ".cache/crabbox-tools")).length, 1, "no temp file is left behind");
 });
 
 test("cleanup still runs when the upload fails", async () => {
@@ -455,6 +915,7 @@ test("the Codex box config routes through the tunnel and names only the key vari
   assert.match(toml, /^model_provider = "clawrouter"$/m);
   assert.match(toml, /^base_url = "http:\/\/127\.0\.0\.1:18789\/v1"$/m);
   assert.match(toml, /^env_key = "CLAWROUTER_API_KEY"$/m);
+  assert.match(toml, /^supports_websockets = true$/m);
   assert.deepEqual(HARNESSES.codex.remoteEnv({ configDir: "/w/config" }), { CODEX_HOME: "/w/config/codex" });
   assert.deepEqual(HARNESSES.codex.localArgv({ model: "clawrouter/gpt-x", prompt: "hi", sessionDir: "/s" }).slice(-3), ["gpt-x", "--", "hi"]);
 });
@@ -657,12 +1118,20 @@ test("Claude gets the per-run key as ANTHROPIC_API_KEY, the prompt on stdin and 
   assert.equal(script.match(new RegExp(f.token, "g")).length, 1, "the key appears once, in CLAWROUTER_API_KEY");
 });
 
+test("remote commands inherit the configured timeout", async () => {
+  const f = remoteFixture();
+  assert.equal(await agentRun(f.options, f.deps), 0);
+  assert.ok(f.calls.length > 0);
+  assert.ok(f.calls.every((call) => call.timeoutMs === f.deps.config.commandTimeoutMs));
+});
+
 test("local placement runs the harness on the laptop with no key and no lease", async () => {
   const f = remoteFixture();
   f.deps.placement = async () => ({ placement: "local" });
   assert.equal(await agentRun(f.options, f.deps), 0);
   assert.deepEqual(f.events, []);
   assert.equal(f.calls[0].command, "pi");
+  assert.equal(f.calls[0].timeoutMs, undefined, "keep the local harness in the foreground process group");
   assert.deepEqual(f.calls[0].args.slice(0, 1), ["-p"]);
 });
 
@@ -741,4 +1210,10 @@ test("Pi context rejects local placement, other harnesses, missing model and uns
   wrongPin.deps.pins.harnesses.pi.version = "1.4.0";
   await assert.rejects(() => agentRun(wrongPin.options, wrongPin.deps), /pinned Pi SDK appliance/);
   assert.deepEqual(wrongPin.events, []);
+});
+
+test("loadConfig refuses a pin to the banned rp-kube-01 donor", () => {
+  assert.throws(() => loadConfig({ HOME: "/h", AGENT_RUN_CRABBOX_MACHINE: "rp-kube-01" }), /rp-kube-01 is banned/);
+  assert.equal(loadConfig({ HOME: "/h", AGENT_RUN_CRABBOX_MACHINE: "lue-dl360-worker-01-donor" }).crabboxMachine, "lue-dl360-worker-01-donor");
+  assert.equal(loadConfig({ HOME: "/h" }).crabboxMachine, undefined);
 });
