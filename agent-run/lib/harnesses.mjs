@@ -6,6 +6,12 @@ import { quote } from "./shell.mjs";
 // harness talks to ClawRouter through the forwarded port with the per-run
 // key from $CLAWROUTER_API_KEY. Adapters never see or embed the key.
 
+export const PI_CODEMODE_TOOLS = ["read", "bash", "edit", "write", "codemode"];
+// One owner for the fleet Pi settings; agent-run turns and crabhelm-workspace profiles both ship this file.
+export function piFleetSettings() {
+  return { quietStartup: true, defaultTools: [...PI_CODEMODE_TOOLS], codemode: { mode: "only" } };
+}
+
 const pi = {
   name: "pi",
   bin: "pi",
@@ -50,7 +56,9 @@ const pi = {
         if (typeof value === "string" && (value.startsWith("!") || /key|token|secret|auth/i.test(name))) delete provider.headers[name];
       }
     }
-    const settings = { quietStartup: true };
+    // Fleet Pi is Code Mode only: the model is declared `codemode` alone and reaches the stock tools through scripts.
+    // --no-extensions (remoteArgv) drops built-in extensions, so remoteArgv loads builtin:codemode explicitly.
+    const settings = piFleetSettings();
     return {
       "pi/models.json": JSON.stringify({ providers: { [config.piProvider]: provider } }, null, 2) + "\n",
       "pi/settings.json": JSON.stringify(settings, null, 2) + "\n",
@@ -77,7 +85,7 @@ const pi = {
       workdir + "/inputs/prompt.md", sessionDir, qualified, thinking ?? "",
     ];
     return [
-      "pi", "-p", "--session-dir", sessionDir, "--no-extensions", "--no-mcp",
+      "pi", "-p", "--session-dir", sessionDir, "--no-extensions", "-e", "builtin:codemode", "--no-mcp",
       ...(qualified ? ["--model", qualified] : []),
       ...(thinking ? ["--thinking", thinking] : []),
     ];

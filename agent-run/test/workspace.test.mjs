@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,7 +35,12 @@ function stubCrabbox() {
 function stubSsh() {
   const { appendFileSync, writeFileSync } = require("node:fs");
   const args = process.argv.slice(2);
-  if (args[0] === "-T") process.stdin.resume();
+  if (args[0] === "-T") {
+    if (process.env.TEST_UPLOAD_DIR) {
+      const out = require("node:fs").createWriteStream(process.env.TEST_UPLOAD_DIR + "/upload-" + process.pid + ".tar");
+      process.stdin.pipe(out);
+    } else process.stdin.resume();
+  }
   appendFileSync(process.env.TEST_LOG, JSON.stringify(["transport", ...args]) + "\n");
   if (args.includes("-N")) {
     const lIdx = args.indexOf("-L");
@@ -238,4 +243,28 @@ test("t3 workspace cleans up lease and ClawRouter key if provisioning fails", as
   assert.ok(putRow);
   assert.ok(trace.some((row) => row[0] === "kubectl" && row[1] === "revoke" && row[2] === putRow[2]));
   assert.ok(trace.some((row) => row[0] === "stop"));
+});
+
+for (const harness of ["pi"]) test("the " + harness + " workspace ships Code Mode only Pi settings in its upload and its guest refuses to start without them", async (t) => {
+  const { call } = await fixture(t);
+  const uploads = mkdtempSync(join(tmpdir(), "crabhelm-workspace-upload-"));
+  t.after(() => rmSync(uploads, { recursive: true, force: true }));
+  const pins = loadPins();
+  Object.assign(pins.harnesses, pins.workspaceHarnesses);
+  const cacheKey = applianceKey(pins, harness);
+  assert.ok(cacheKey);
+  await call(["start", "repo", harness], { TEST_UPLOAD_DIR: uploads });
+  const tars = readdirSync(uploads);
+  assert.equal(tars.length, 1);
+  const listing = await exec("tar", ["-tf", join(uploads, tars[0])]);
+  assert.match(listing.stdout, /^pi-settings\.json$/m);
+  const extracted = await exec("tar", ["-xOf", join(uploads, tars[0]), "pi-settings.json"]);
+  assert.deepEqual(JSON.parse(extracted.stdout), { quietStartup: true, defaultTools: ["read", "bash", "edit", "write", "codemode"], codemode: { mode: "only" } });
+});
+
+test("the workspace guest installs Pi settings into the profile's agent dir and refuses to start without them", () => {
+  const guest = readFileSync(fileURLToPath(new URL("../lib/workspace-guest.sh", import.meta.url)), "utf8");
+  assert.match(guest, /profile" == pi \|\| "\$profile" == pii \|\| "\$profile" == t3/);
+  assert.match(guest, /install -m 0600 "\$root\/pi-settings\.json" "\$PI_CODING_AGENT_DIR\/settings\.json"/);
+  assert.match(guest, /refusing to start Pi with direct tools/);
 });
