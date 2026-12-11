@@ -45,3 +45,7 @@ pnpm agent-run:test runs the dependency-free validation and transport tests. To 
 The deterministic contract runs only against a loopback HTTP fake API. It checks the serialized system prompt, history, tool declarations and exactly one current prompt across a tool turn. It returns both an allowed read and a forbidden bash call. The test proves that read works when allowed, both calls fail for an empty policy, and forbidden bash never creates its marker file. It also checks that project instructions and saved defaults cannot widen the policy. This is not a live-provider or off-laptop acceptance receipt.
 
 The my-pi hook remains safe-local until a separate hook-enablement change consumes this contract. Reflection acceptance still requires both slices to be merged and installed.
+
+## Code Mode exception
+
+This transport keeps its exact stock-tool contract and does not load the Code Mode extension, so a context turn declares the caller's direct tools to the model, unlike ordinary remote Pi turns, which are Code Mode only. A caller that is Code Mode only cannot express its tool state here (`codemode` is not an accepted tool name) and must keep its session local. Changing this needs an owner decision.

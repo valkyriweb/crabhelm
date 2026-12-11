@@ -21,6 +21,7 @@ node agent-run/bin/agent-run.mjs sweep                                  # revoke
 - Output: `--out DIR` (default `./agent-run-<run id>`) holds `session/` and `receipt.json`. The receipt records placement, target lease, exit code and key revocation proof.
 - Defaults (provider `serve`, type `cpu2`, kube context `lue-kube`) and their `AGENT_RUN_*` overrides: `agent-run/lib/config.mjs`.
 - Credentials: agent-run makes one ClawRouter key per run and revokes it when the run ends. Never print, log or store a key. Rules: `docs/agent-run/credentials.md`.
+- Pi on leases is Code Mode only: remote `pi` turns and `crabhelm-workspace` pi/pii/t3 profiles ship `piFleetSettings()` (`defaultTools` with `codemode`, `codemode.mode: only`); remote argv loads `-e builtin:codemode` because `--no-extensions` drops built-ins. The `--pi-context-file` SDK transport and local placement are exceptions; see `docs/agent-run/pi-context.md`.
 - Placement contract: `~/Projects/personal/harbor/docs/capacity-placement.md`.
 - Design: `docs/agent-run/design.md`. Pi child context: `docs/agent-run/pi-context.md`.
 

@@ -10,7 +10,7 @@ import { ensureAppliance, loadPins, withCacheLock, writeFileAtomic } from "./app
 import { ClawRouterAdmin, newKeyName } from "./clawrouter.mjs";
 import { BANNED_CRABBOX_MACHINES, loadConfig } from "./config.mjs";
 import { Crabbox, sshCommand } from "./crabbox.mjs";
-import { harness as getHarness } from "./harnesses.mjs";
+import { harness as getHarness, piFleetSettings } from "./harnesses.mjs";
 import { childEnv, run } from "./proc.mjs";
 import { quote } from "./shell.mjs";
 
@@ -74,6 +74,8 @@ function parseT3Providers(env = process.env) {
   }
   return names;
 }
+
+const PI_PROFILES = new Set(["pi", "pii", "t3"]);
 
 function buildPiModelsJson(config) {
   if (existsSync(config.piModelsFile)) {
@@ -236,6 +238,11 @@ async function install(config, record, appliances, crabbox, extra = {}) {
     if (record.password) {
       writeFileSync(join(stage, "password"), record.password + "\n", { mode: 0o600 });
       tarFiles.push("password");
+    }
+    if (PI_PROFILES.has(record.harness)) {
+      // Required, never optional: the guest refuses a Pi profile without it rather than fall back to direct tools.
+      writeFileSync(join(stage, "pi-settings.json"), JSON.stringify(piFleetSettings(), null, 2) + "\n", { mode: 0o600 });
+      tarFiles.push("pi-settings.json");
     }
     if (record.harness === "t3") {
       for (let i = 0; i < providerNames.length; i++) {

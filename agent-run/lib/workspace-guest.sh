@@ -114,6 +114,13 @@ case "$1" in
       "${apt[@]}" install -y -qq "${missing[@]}"
     fi
     mkdir -p "$HOME"
+    # Pi profiles (pi, pii, and the Pi driver inside t3) are Code Mode only; no settings file means no start.
+    if [[ "$profile" == pi || "$profile" == pii || "$profile" == t3 ]]; then
+      [[ -s "$root/pi-settings.json" ]] || { echo 'Missing Pi Code Mode settings; refusing to start Pi with direct tools.' >&2; exit 1; }
+      mkdir -p "$PI_CODING_AGENT_DIR"
+      install -m 0600 "$root/pi-settings.json" "$PI_CODING_AGENT_DIR/settings.json"
+      rm -f "$root/pi-settings.json"
+    fi
     unpack runtime "$runtime_digest"
     if [[ "$profile" == rusty ]]; then
       unpack launcher "$launcher_digest"

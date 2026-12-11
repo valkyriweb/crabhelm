@@ -1217,3 +1217,65 @@ test("loadConfig refuses a pin to the banned rp-kube-01 donor", () => {
   assert.equal(loadConfig({ HOME: "/h", AGENT_RUN_CRABBOX_MACHINE: "lue-dl360-worker-01-donor" }).crabboxMachine, "lue-dl360-worker-01-donor");
   assert.equal(loadConfig({ HOME: "/h" }).crabboxMachine, undefined);
 });
+
+test("remote Pi is Code Mode only: settings select codemode in only mode and argv loads the built-in extension", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-run-pi-codemode-"));
+  const modelsFile = join(dir, "models.json");
+  writeFileSync(modelsFile, JSON.stringify({ providers: { clawrouter: { baseUrl: "http://127.0.0.1:8798", api: "anthropic-messages", apiKey: "k", models: [{ id: "m" }] } } }));
+  const files = HARNESSES.pi.remoteConfig({ config: { piModelsFile: modelsFile, piProvider: "clawrouter" }, remoteBaseUrl: "http://127.0.0.1:18789" });
+  const settings = JSON.parse(files["pi/settings.json"]);
+  assert.equal(settings.quietStartup, true);
+  assert.deepEqual(settings.defaultTools, ["read", "bash", "edit", "write", "codemode"]);
+  assert.deepEqual(settings.codemode, { mode: "only" });
+  const argv = HARNESSES.pi.remoteArgv({ config: { piProvider: "clawrouter" }, model: "m", sessionDir: "/s", workdir: "/w" });
+  const ne = argv.indexOf("--no-extensions");
+  assert.ok(ne > 0 && argv[ne + 1] === "-e" && argv[ne + 2] === "builtin:codemode", "--no-extensions also drops built-ins; codemode must be loaded explicitly");
+  assert.ok(!argv.includes("--tools"), "tool selection comes from settings, not a second mechanism");
+});
+
+// Model-facing boundary: run the pinned Pi CLI against a fake Responses provider and record the declared tools.
+const piCli = process.env.AGENT_RUN_PI_TEST_CLI;
+test("pinned Pi declares only codemode to the model with the fleet config; the old config declared direct tools", { skip: !piCli && "set AGENT_RUN_PI_TEST_CLI to the pinned Pi CLI (node_modules/.bin/pi)" }, async (t) => {
+  const { createServer } = await import("node:http");
+  const { spawn } = await import("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "agent-run-pi-boundary-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const declared = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      declared.push((JSON.parse(body).tools ?? []).map((tool) => tool.name));
+      const ev = (type, data) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
+      const item = { type: "message", id: "m1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      ev("response.created", { response: { id: "r", object: "response", status: "in_progress", output: [] } });
+      ev("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
+      ev("response.content_part.added", { output_index: 0, item_id: "m1", content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+      ev("response.output_text.delta", { output_index: 0, item_id: "m1", content_index: 0, delta: "ok" });
+      ev("response.output_item.done", { output_index: 0, item });
+      ev("response.completed", { response: { id: "r", object: "response", status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
+      res.end();
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  const modelsFile = join(dir, "src-models.json");
+  const base = "http://127.0.0.1:" + server.address().port;
+  writeFileSync(modelsFile, JSON.stringify({ providers: { fake: { baseUrl: base + "/v1", api: "openai-responses", apiKey: "k", models: [{ id: "m", reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 4000 }] } } }));
+  const runPi = async (settings, argvFor) => {
+    const agentDir = mkdtempSync(join(dir, "agent-"));
+    const files = HARNESSES.pi.remoteConfig({ config: { piModelsFile: modelsFile, piProvider: "fake" }, remoteBaseUrl: base + "/v1" });
+    writeFileSync(join(agentDir, "models.json"), files["pi/models.json"]);
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings(JSON.parse(files["pi/settings.json"]))));
+    const argv = argvFor(HARNESSES.pi.remoteArgv({ config: { piProvider: "fake" }, model: "m", sessionDir: join(agentDir, "s"), workdir: dir }));
+    const child = spawn(piCli, argv.slice(1).concat(["--", "hi"]), { cwd: dir, env: { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: agentDir, PI_SKIP_VERSION_CHECK: "1", PI_TELEMETRY: "0", CLAWROUTER_API_KEY: "synthetic" }, stdio: "ignore" });
+    const code = await new Promise((done, reject) => { child.once("error", reject); child.once("exit", done); });
+    assert.equal(code, 0);
+  };
+  // Pre-change shape: settings without codemode, argv without the built-in extension.
+  await runPi(() => ({ quietStartup: true }), (argv) => argv.filter((a, i) => a !== "-e" && argv[i - 1] !== "-e"));
+  // Post-change shape: exactly what agent-run ships.
+  await runPi((s) => s, (argv) => argv);
+  assert.deepEqual(declared, [["read", "bash", "edit", "write"], ["codemode"]]);
+});
