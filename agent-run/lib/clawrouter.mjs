@@ -10,7 +10,7 @@ export const GRANT_REF = /^[^/\u0000-\u001f\u007f]{1,256}$/;
 // Runs inside the ClawRouter pod. It reads the admin token from the pod's own
 // environment, calls the loopback admin API, and prints only non-secret
 // credential metadata. The put body mirrors "clawctl device add" with the
-// approved xai provider added. It sets no budget or request cap. An optional
+// approved xai and lyber providers. It sets no budget or request cap. An optional
 // fourth argument limits the key to one OpenAI grant (token reference).
 export const IN_POD_SCRIPT = String.raw`
 const [op, name, sha, openaiGrant] = process.argv.slice(1);
@@ -34,7 +34,7 @@ try {
     if (!/^[0-9a-f]{64}$/.test(sha ?? "")) out({ ok: false, op, error: "invalid sha256" }, 2);
     if (openaiGrant !== undefined && !/^[^\/\u0000-\u001f\u007f]{1,256}$/.test(openaiGrant)) out({ ok: false, op, error: "invalid openai grant" }, 2);
     await call("PUT", "/v1/admin/keys/" + name, {
-      secretSha256: sha, providers: ["openai", "anthropic", "xai"], tenantId: "default",
+      secretSha256: sha, providers: ["openai", "anthropic", "xai", "lyber"], tenantId: "default",
       tokenRole: "service", retainRequestContent: false,
       ...(openaiGrant ? { grantRouting: { eligibleGrants: { openai: [openaiGrant] } } } : {}),
     });
