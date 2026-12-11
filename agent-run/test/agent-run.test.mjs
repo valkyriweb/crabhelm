@@ -223,9 +223,9 @@ function podPutBody(extraArgs) {
   return { body: line?.slice(5), stdout: result.stdout, status: result.status };
 }
 
-test("without AGENT_RUN_OPENAI_GRANT the mint argv and body are unchanged", async () => {
+test("without AGENT_RUN_OPENAI_GRANT the mint does not send grant routing", async () => {
   assert.equal(podPutBody([]).body, JSON.stringify({
-    secretSha256: "a".repeat(64), providers: ["openai", "anthropic", "xai"], tenantId: "default",
+    secretSha256: "a".repeat(64), providers: ["openai", "anthropic", "xai", "lyber"], tenantId: "default",
     tokenRole: "service", retainRequestContent: false,
   }));
   const pod = fakePod();
