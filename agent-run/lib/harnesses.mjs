@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { quote } from "./shell.mjs";
 
 // Per-harness adapters. Each adapter knows how to run one non-interactive
@@ -102,14 +102,47 @@ function codexArgs({ model, thinking, lastMessage }) {
   ];
 }
 
+function portableMatcher(path) {
+  if (!path) return;
+  try {
+    if (lstatSync(path).isFile()) return readFileSync(path);
+  } catch (error) {
+    if (!["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) throw error;
+  }
+}
+
+// Remote turns and new workspaces both start with an empty Codex home.
+export function codexFleetFiles(config) {
+  const settings = [
+    "[features]",
+    "code_mode = true",
+    "code_mode_only = " + (config.codexCodeModeOnly !== false),
+    "code_mode_tool_search = true",
+  ];
+  const files = {};
+  const matcher = portableMatcher(config.codexDiscoveryFile);
+  if (matcher?.length) {
+    files["codex-discovery.mjs"] = matcher;
+    settings.push(
+      "omit_skill_descriptions = true",
+      "",
+      "[mcp_servers.codex-skill-search]",
+      'command = "sh"',
+      `args = ["-c", 'exec node "$CODEX_HOME/codex-discovery.mjs" --portable']`,
+      'env_vars = ["CODEX_HOME"]',
+      "required = true",
+    );
+  }
+  return { ...files, "config.toml": settings.join("\n") + "\n" };
+}
+
 const codex = {
   name: "codex",
   bin: "codex",
   localArgv({ model, thinking, prompt, sessionDir }) {
     return ["codex", ...codexArgs({ model, thinking, lastMessage: sessionDir + "/last-message.md" }), "--", prompt];
   },
-  // A fresh CODEX_HOME holding only a ClawRouter provider that reads the per-run key from the environment.
-  remoteConfig({ remoteBaseUrl }) {
+  remoteConfig({ config, remoteBaseUrl }) {
     const toml = [
       "model_provider = \"clawrouter\"",
       "",
@@ -121,7 +154,9 @@ const codex = {
       "supports_websockets = true",
       "",
     ].join("\n");
-    return { "codex/config.toml": toml };
+    const files = codexFleetFiles(config);
+    files["config.toml"] = toml + "\n" + files["config.toml"];
+    return Object.fromEntries(Object.entries(files).map(([name, data]) => ["codex/" + name, data]));
   },
   remoteEnv({ configDir }) {
     return { CODEX_HOME: configDir + "/codex" };

@@ -994,8 +994,33 @@ test("the Codex box config routes through the tunnel and names only the key vari
   assert.match(toml, /^base_url = "http:\/\/127\.0\.0\.1:18789\/v1"$/m);
   assert.match(toml, /^env_key = "CLAWROUTER_API_KEY"$/m);
   assert.match(toml, /^supports_websockets = true$/m);
+  assert.match(toml, /\[features\]\ncode_mode = true\ncode_mode_only = true\ncode_mode_tool_search = true/);
+  assert.doesNotMatch(toml, /mcp_servers|omit_skill_descriptions/);
   assert.deepEqual(HARNESSES.codex.remoteEnv({ configDir: "/w/config" }), { CODEX_HOME: "/w/config/codex" });
   assert.deepEqual(HARNESSES.codex.localArgv({ model: "clawrouter/gpt-x", prompt: "hi", sessionDir: "/s" }).slice(-3), ["gpt-x", "--", "hi"]);
+});
+
+test("Codex can restore direct tools and ships only the optional portable matcher", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "codex-run-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, ".local/share/codex-discovery");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "portable.mjs"), "export {};");
+  writeFileSync(join(dir, "settings.json"), "private");
+  const config = loadConfig({ HOME: home, AGENT_RUN_CODEX_CODE_MODE_ONLY: "0" });
+  const files = HARNESSES.codex.remoteConfig({ config, remoteBaseUrl: "http://127.0.0.1:18789" });
+  assert.deepEqual(Object.keys(files).sort(), ["codex/codex-discovery.mjs", "codex/config.toml"]);
+  assert.equal(files["codex/codex-discovery.mjs"].toString(), "export {};");
+  const toml = files["codex/config.toml"];
+  assert.match(toml, /^code_mode_only = false$/m);
+  assert.match(toml, /\[mcp_servers.codex-skill-search\]/);
+  assert.match(toml, /codex-discovery.mjs" --portable/);
+  assert.ok(!toml.includes(home));
+
+  const blocked = loadConfig({ HOME: join(dir, "settings.json") });
+  const fallback = HARNESSES.codex.remoteConfig({ config: blocked, remoteBaseUrl: "http://127.0.0.1:18789" });
+  assert.match(fallback["codex/config.toml"], /^code_mode_only = true$/m);
+  assert.doesNotMatch(fallback["codex/config.toml"], /mcp_servers|omit_skill_descriptions/);
 });
 
 test("Grok uses the xAI ClawRouter route with a per-run key and isolated profile", () => {

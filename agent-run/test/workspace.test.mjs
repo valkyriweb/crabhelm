@@ -35,7 +35,9 @@ function stubCrabbox() {
 function stubSsh() {
   const { appendFileSync, writeFileSync } = require("node:fs");
   const args = process.argv.slice(2);
-  if (args[0] === "-T") process.stdin.resume();
+  if (args[0] === "-T" && process.env.TEST_UPLOAD && args.at(-1).includes("tar --no-same-owner")) {
+    process.stdin.pipe(require("node:fs").createWriteStream(process.env.TEST_UPLOAD));
+  } else if (args[0] === "-T") process.stdin.resume();
   appendFileSync(process.env.TEST_LOG, JSON.stringify(["transport", ...args]) + "\n");
   if (args.includes("-N")) {
     const lIdx = args.indexOf("-L");
@@ -145,6 +147,16 @@ async function fixture(t) {
   };
 }
 
+test("a stand-alone Codex workspace ships a fresh Code Mode only profile", async (t) => {
+  const { call, record } = await fixture(t);
+  const archive = record("upload") + ".tar";
+  await call(["start", "solo", "codex"], { TEST_UPLOAD: archive });
+  const { stdout } = await exec("tar", ["-xOf", archive, "home/.codex/config.toml"]);
+  assert.match(stdout, /^code_mode_only = true$/m);
+  assert.doesNotMatch(stdout, /model_provider|mcp_servers/);
+  await call(["stop", "solo"]);
+});
+
 test("concurrent starts provision once and reconnect never syncs the checkout", async (t) => {
   const { call, calls, record } = await fixture(t);
   await Promise.all([call(["start", "repo", "pi"]), call(["start", "repo", "pi"])]);
@@ -187,10 +199,13 @@ test("t3 workspace provisions dual SSH tunnel, links into T3 Code, reconnects if
     s.on("error", reject);
   });
 
-  await call(["start", "t3dev", "t3", "--local-port", String(port)], { CRABHELM_T3_PROVIDERS: "pi" });
+  const archive = record("upload") + ".tar";
+  await call(["start", "t3dev", "t3", "--local-port", String(port)], { CRABHELM_T3_PROVIDERS: "pi,codex", TEST_UPLOAD: archive });
   const state = JSON.parse(readFileSync(record("t3dev"), "utf8"));
   t.after(() => { try { if (state.tunnelPid) process.kill(state.tunnelPid, "SIGKILL"); } catch {} });
 
+  const { stdout } = await exec("tar", ["-xOf", archive, "home/.codex/config.toml"]);
+  assert.match(stdout, /^code_mode_only = true$/m);
   assert.equal(state.harness, "t3");
   assert.equal(state.state, "ready");
   assert.equal(state.localPort, port);
