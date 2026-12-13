@@ -228,8 +228,8 @@ test("lease-check parses the script output and fails closed", async () => {
   const calls = [];
   const crabbox = {
     warmup: async (slug) => { calls.push("warmup"); return { leaseId: "cbx_1", slug }; },
-    sshArgv: async () => ["ssh", "-i", "k", "crabbox@cbx_1"],
-    stop: async () => { calls.push("stop"); return { stopped: true }; },
+    sshArgv: async (target) => { calls.push(["connect", target]); return ["ssh", "-i", "k", "crabbox@cbx_1"]; },
+    stop: async (target) => { calls.push(["stop", target]); return { stopped: true }; },
   };
   const script = readFileSync(SCRIPT, "utf8");
   const runner = async (cmd, args, options) => {
@@ -240,5 +240,22 @@ test("lease-check parses the script output and fails closed", async () => {
   };
   const report = await leaseCheck({ crabboxProvider: "serve", crabboxType: "cpu2", commandTimeoutMs: 1000 }, { crabbox, runner, log: silent });
   assert.equal(report.clean, true);
-  assert.deepEqual(calls, ["warmup", "ssh", "stop"]);
+  assert.deepEqual(calls, ["warmup", ["connect", "cbx_1"], "ssh", ["stop", "cbx_1"]]);
+});
+
+test("lease-check cleans up a failed warmup without connecting", async () => {
+  const { leaseCheck } = await import("../lib/lease-check.mjs");
+  for (const leaseId of ["cbx_1", undefined]) {
+    let requested;
+    const stops = [];
+    const crabbox = {
+      warmup: async (slug) => {
+        requested = slug;
+        throw Object.assign(new Error("warmup failed"), { leaseId });
+      },
+      stop: async (target) => { stops.push(target); return { stopped: true }; },
+    };
+    await assert.rejects(leaseCheck({}, { crabbox, log: silent }), /warmup failed/);
+    assert.deepEqual(stops, [leaseId ?? requested]);
+  }
 });

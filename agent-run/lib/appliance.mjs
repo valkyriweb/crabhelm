@@ -6,7 +6,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { childEnv, run } from "./proc.mjs";
 import { quote } from "./shell.mjs";
-import { sshCommand } from "./crabbox.mjs";
+import { sshCommand, warmupTarget } from "./crabbox.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -444,7 +444,7 @@ async function buildUnlocked({ config, pins, harness, crabbox, log = process.std
   const dir = join(config.cacheDir, "appliances");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const partial = join(dir, key + ".tgz.partial-" + uniqueSuffix());
-  const lease = { slug, stopped: false };
+  const lease = { slug };
   let stage;
   let leaseRequested = false;
   try {
@@ -457,9 +457,8 @@ async function buildUnlocked({ config, pins, harness, crabbox, log = process.std
     }
     log.write("agent-run: install scripts in " + staged.installScripts.join(", ") + "; building on a lease\n");
     leaseRequested = true;
-    const leased = await crabbox.warmup(slug, log);
-    lease.leaseId = leased.leaseId;
-    const base = await crabbox.sshArgv(slug);
+    await warmupTarget(crabbox, lease, log);
+    const base = await crabbox.sshArgv(lease.leaseId);
     const script = buildScript(pins, harness, "/tmp/agentrun-build-" + key, staged);
     const out = createWriteStream(partial, { mode: 0o600 });
     const packer = spawn("tar", ["-cf", "-", "-C", stage, "node.tgz", "app", "tarballs"], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, COPYFILE_DISABLE: "1" } });
@@ -486,7 +485,7 @@ async function buildUnlocked({ config, pins, harness, crabbox, log = process.std
     rmSync(partial, { force: true });
     if (stage) rmSync(stage, { recursive: true, force: true });
     if (leaseRequested) {
-      const stop = await crabbox.stop(slug).catch((error) => ({ stopped: false, error: String(error) }));
+      const stop = await crabbox.stop(lease.leaseId ?? slug).catch((error) => ({ stopped: false, error: String(error) }));
       log.write("agent-run: build lease cleanup stopped=" + stop.stopped + " slug=" + slug + "\n");
     }
   }

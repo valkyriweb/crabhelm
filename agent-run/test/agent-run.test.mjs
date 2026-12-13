@@ -165,6 +165,34 @@ test("stopping a lease the coordinator never created counts as stopped", async (
   assert.equal((await new Crabbox({ crabboxProvider: "serve" }, { runner: failing }).stop("s")).stopped, false);
 });
 
+test("stop requires unambiguous release evidence for the requested lease", async () => {
+  const released = "released lease=cbx_1 server=1";
+  const missing = "coordinator POST /v1/leases/cbx_1/release: http 404";
+  const pending = "release accepted lease=cbx_1; coordinator cleanup continues";
+  const stop = (stdout, stderr = "") => new Crabbox({ crabboxProvider: "serve" }, {
+    runner: async () => ({ code: 0, stdout, stderr }),
+  }).stop("cbx_1");
+  assert.equal((await stop(released, released)).stopped, true);
+  assert.equal((await stop(missing, missing + ": not found\r\n")).absent, true);
+  for (const reply of [
+    ["released lease=cbx_2"],
+    [released, "released lease=cbx_2"],
+    ["not released lease=cbx_1"],
+    [missing.replace("cbx_1", "cbx_2")],
+    [missing, missing.replace("cbx_1", "cbx_2")],
+    [missing, missing.replace("404", "500")],
+    ["no confirmation; diagnostic: " + missing],
+    [released, missing],
+    [pending],
+    [pending, released],
+    ["released lease=private-fixture"],
+  ]) {
+    const result = await stop(...reply);
+    assert.equal(result.stopped, false, reply.join("\n"));
+    assert.equal(result.lease, null);
+  }
+});
+
 test("sshCommand puts options before the destination", () => {
   assert.deepEqual(
     sshCommand(["ssh", "-p", "22", "user@box"], { options: ["-R", "1:h:2"], remote: "bash -s" }),
@@ -329,10 +357,57 @@ test("warmup requests standard capacity and the selected donor", async () => {
   assert.equal((await box.warmup("s", sink())).leaseId, "cbx_1");
 });
 
+test("warmup needs a single matching lease identity across both streams, even on exit zero", async () => {
+  const line = "leased cbx_1 slug=s server=0 type=cpu2";
+  const warmup = (stdout, stderr = "", leaseId, code = 0) => new Crabbox(loadConfig({}), {
+    runner: async () => ({ code, stdout, stderr }),
+  }).warmup("s", sink(), { leaseId });
+  assert.deepEqual(await warmup(line, line + "\r\n", "cbx_1"), { leaseId: "cbx_1", slug: "s" });
+  for (const args of [
+    ["leased cbx_1 slug=other"],
+    ["leased not-a-lease slug=s"],
+    [line, "leased cbx_2 slug=s"],
+    ["leased cbx_2 slug=s\n" + line],
+    [line, "leased cbx_1 slug=other"],
+    [line, "", "cbx_2"],
+    [line, "leased cbx_2 slug=s", undefined, 5],
+  ]) {
+    await assert.rejects(warmup(...args), (error) => {
+      assert.equal(error.leaseId, undefined);
+      assert.equal(error.capacity, false);
+      assert.doesNotMatch(error.message, /not-a-lease|cbx_/);
+      return true;
+    });
+  }
+});
+
+test("agentRun refuses a mismatched warmup before upload but still cleans up its requested slug", async () => {
+  const f = remoteFixture();
+  let stopped;
+  f.deps.crabbox = new Crabbox(f.deps.config, {
+    runner: async (_command, args) => {
+      f.events.push(args[0]);
+      if (args[0] === "stop") stopped = args.at(-1);
+      return { code: 0, stdout: "leased cbx_other slug=other", stderr: "" };
+    },
+  });
+  try {
+    assert.equal(await agentRun(f.options, f.deps), EXIT_INFRA);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.events, ["mint", "warmup", "revoke", "stop"]);
+    const receipt = JSON.parse(readFileSync(join(f.options.out, "receipt.json"), "utf8"));
+    assert.equal(stopped, receipt.target.slug);
+    assert.equal(receipt.target.leaseId, undefined);
+    assert.match(receipt.error, /lease identity/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("warmup retains failure classification and lease parsing without printing raw diagnostics", async () => {
   const box = new Crabbox(loadConfig({}), {
     runner: (_command, _args, options) => run(process.execPath, ["-e", String.raw`
-      process.stdout.write("leased cbx_1 slug=s\n");
+      process.stdout.write("leased cbx_1 slug=s server=1 private-fixture\n");
       process.stderr.write("serve_capacity_unavailable CLAWROUTER_API_KEY=clawrouter-live-fixture-key\n");
       process.exitCode = 1;
     `], options),
@@ -513,15 +588,18 @@ test("remote warmup logs complete allowlisted progress before exit and still cle
   let beforeLease;
   let atLease;
   let warmupChild;
-  let stoppedSlug;
+  let stoppedId;
   fixture.deps.log = new Writable({ write(chunk, _enc, done) { output += chunk; done(); } });
   fixture.deps.crabbox = new Crabbox(fixture.deps.config, {
     runner: async (command, args, options) => {
       assert.equal(command, "crabbox");
-      if (args[0] === "ssh") return { code: 0, stdout: "ssh -p 22 u@cbx_1\n", stderr: "" };
+      if (args[0] === "ssh") {
+        assert.equal(args.at(-1), "cbx_1");
+        return { code: 0, stdout: "ssh -p 22 u@cbx_1\n", stderr: "" };
+      }
       if (args[0] === "stop") {
         fixture.events.push("stop");
-        stoppedSlug = args.at(-1);
+        stoppedId = args.at(-1);
         return { code: 0, stdout: "released lease=cbx_1\n", stderr: "" };
       }
       assert.equal(args[0], "warmup");
@@ -568,7 +646,7 @@ test("remote warmup logs complete allowlisted progress before exit and still cle
     assert.equal(await running, 0);
     const receipt = JSON.parse(readFileSync(join(fixture.options.out, "receipt.json"), "utf8"));
     assert.equal(receipt.target.leaseId, "cbx_1");
-    assert.equal(stoppedSlug, receipt.target.slug);
+    assert.equal(stoppedId, receipt.target.leaseId);
     assert.deepEqual(receipt.target.cleanup, { stopped: true, exitCode: 0, lease: "cbx_1" });
     assert.deepEqual(fixture.events, ["mint", "warmup", "revoke", "stop"]);
     assert.deepEqual(output.split("\n").filter((line) => line.startsWith("agent-run: crabbox ")).sort(), [

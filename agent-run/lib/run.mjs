@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { ClawRouterAdmin, KEY_PREFIX, newKeyName } from "./clawrouter.mjs";
-import { Crabbox, sshCommand } from "./crabbox.mjs";
+import { Crabbox, sshCommand, warmupTarget } from "./crabbox.mjs";
 import { ensureAppliance, loadPins } from "./appliance.mjs";
 import { harness as harnessAdapter } from "./harnesses.mjs";
 import { childEnv, run } from "./proc.mjs";
@@ -237,12 +237,12 @@ export async function agentRun(options, deps = {}) {
     if (interrupted) throw new Error("interrupted");
 
     leaseRequested = true;
-    const lease = await crabbox.warmup(slug, log, { onSpawn: step });
-    receipt.target.leaseId = lease.leaseId;
     receipt.target.requestedMachine = config.crabboxMachine ?? null;
-    log.write("agent-run: run details provider=" + config.crabboxProvider + " lease=" + lease.leaseId + " slug=" + slug + "\n");
+    await warmupTarget(crabbox, receipt.target, log, { onSpawn: step });
+    const { leaseId } = receipt.target;
+    log.write("agent-run: run details provider=" + config.crabboxProvider + " lease=" + leaseId + " slug=" + slug + "\n");
     if (interrupted) throw new Error("interrupted");
-    const base = await crabbox.sshArgv(slug);
+    const base = await crabbox.sshArgv(leaseId);
 
     // Inputs: prompt, attachments and harness config. No key material.
     mkdirSync(join(stage, "inputs", "attach"), { recursive: true });
@@ -318,7 +318,7 @@ export async function agentRun(options, deps = {}) {
       collect: adapter.remoteCollect?.({ configDir: workdir + "/config", sessionDir: workdir + "/out/session" }) ?? [],
     });
     const output = tee(join(out, "stdout.txt"), stdout);
-    log.write("agent-run: running " + adapter.name + " on " + lease.leaseId + "\n");
+    log.write("agent-run: running " + adapter.name + " on " + leaseId + "\n");
     const result = await runner("ssh", sshCommand(base, {
       options: ["-o", "ExitOnForwardFailure=yes", "-R", forward],
       remote: "bash -s",
@@ -350,10 +350,6 @@ export async function agentRun(options, deps = {}) {
       receipt.queueReceiptRemoved = true;
     }
   } catch (error) {
-    if (typeof error?.leaseId === "string" && /^cbx_[a-z0-9_-]+$/i.test(error.leaseId) && receipt.target && typeof receipt.target === "object" && !receipt.target.leaseId) {
-      receipt.target.leaseId = error.leaseId;
-      receipt.target.requestedMachine ??= config.crabboxMachine ?? null;
-    }
     const message = String(error?.message ?? error);
     receipt.error = message;
     log.write("agent-run: " + message + "\n");
@@ -370,11 +366,12 @@ export async function agentRun(options, deps = {}) {
       key.token = undefined;
     }
     if (leaseRequested) {
-      const stop = await crabbox.stop(slug).catch((error) => ({ stopped: false, error: String(error) }));
+      const target = receipt.target.leaseId ?? slug;
+      const stop = await crabbox.stop(target).catch((error) => ({ stopped: false, error: String(error) }));
       receipt.target.cleanup = stop;
       log.write("agent-run: lease cleanup stopped=" + stop.stopped + " slug=" + slug + "\n");
       if (!stop.stopped) {
-        log.write("agent-run: lease NOT stopped; run: crabbox stop --provider " + config.crabboxProvider + " --id " + slug + "\n");
+        log.write("agent-run: lease NOT stopped; run: crabbox stop --provider " + config.crabboxProvider + " --id " + target + "\n");
         if (exitCode === 0) exitCode = EXIT_INFRA;
       }
     }
