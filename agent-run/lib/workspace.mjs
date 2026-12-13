@@ -10,7 +10,7 @@ import { ensureAppliance, loadPins, withCacheLock, writeFileAtomic } from "./app
 import { ClawRouterAdmin, newKeyName } from "./clawrouter.mjs";
 import { BANNED_CRABBOX_MACHINES, loadConfig } from "./config.mjs";
 import { Crabbox, sshCommand } from "./crabbox.mjs";
-import { harness as getHarness } from "./harnesses.mjs";
+import { codexFleetFiles, harness as getHarness } from "./harnesses.mjs";
 import { childEnv, run } from "./proc.mjs";
 import { quote } from "./shell.mjs";
 
@@ -229,6 +229,14 @@ async function install(config, record, appliances, crabbox, extra = {}) {
     symlinkSync(guest, join(stage, "guest.sh"));
     symlinkSync(resolve(runtime.path), join(stage, "runtime.tgz"));
     const tarFiles = ["settings", "guest.sh", "runtime.tgz"];
+    if (record.harness === "codex" || providerNames.includes("codex")) {
+      const codexHome = "home/.codex";
+      mkdirSync(join(stage, codexHome), { recursive: true, mode: 0o700 });
+      for (const [name, data] of Object.entries(codexFleetFiles(config))) {
+        writeFileSync(join(stage, codexHome, name), data, { mode: 0o600 });
+      }
+      tarFiles.push(codexHome);
+    }
     if (launcher) {
       symlinkSync(resolve(launcher.path), join(stage, "launcher.tgz"));
       tarFiles.push("launcher.tgz");

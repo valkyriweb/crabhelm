@@ -34,6 +34,9 @@ if [[ -d "$root/providers" ]]; then
   done
   export PATH
 fi
+if [[ "$profile" == codex ]]; then
+  export CODEX_HOME="$HOME/.codex"
+fi
 if [[ "$profile" == t3 ]]; then
   export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
 else
@@ -157,7 +160,7 @@ ENVEOF
         rm -f "$root/codex-model-catalog.json"
         catalog_line="model_catalog_json = $(json_str "$HOME/.codex/model-catalog.clawrouter.json")"
       fi
-      cat > "$HOME/.codex/config.toml" <<CODEXEOF
+      cat > "$root/t3/codex-provider.toml" <<CODEXEOF
 model_provider = "clawrouter"
 ${catalog_line}
 model = "clawrouter/gpt-6.2-sol-200k"
@@ -172,6 +175,10 @@ env_key = "CLAWROUTER_API_KEY"
 wire_api = "responses"
 supports_websockets = true
 CODEXEOF
+      if [[ -f "$HOME/.codex/config.toml" ]]; then
+        cat "$HOME/.codex/config.toml" >> "$root/t3/codex-provider.toml"
+      fi
+      mv "$root/t3/codex-provider.toml" "$HOME/.codex/config.toml"
       chmod 0600 "$HOME/.codex/config.toml"
 
       if [[ -s "$root/pi-models.json" ]]; then

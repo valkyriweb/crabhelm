@@ -47,6 +47,19 @@ class. `AGENT_RUN_CRABBOX_MACHINE` pins serve placement; without it, crabbox use
 `serve.machine` from its user config. Without either, the broker chooses by
 free CPUs and can pick `rp-kube-01`, so keep the user-config pin.
 
+New remote Codex turns, standalone Codex workspaces and T3 workspaces with
+the Codex provider use Code Mode only with tool search. Set
+`AGENT_RUN_CODEX_CODE_MODE_ONLY=0` on the control host before starting a new
+turn or workspace to keep direct tools available too. Existing workspaces
+keep their profiles. Local turns use the caller's Codex settings.
+
+To add offline skill lookup, install a trusted, self-contained Node MCP server
+as a regular file at `~/.local/share/codex-discovery/portable.mjs` on the
+control host. Its presence opts in to copying this file to Codex leases.
+The guest runs it with `--portable` as the required `codex-skill-search`
+server. Keep personal settings and credentials out of the file. Without
+the file, native tool search and skill descriptions stay available.
+
 Pi maps `openai-codex-responses` models to `openai-responses` at the
 forwarded `/v1` endpoint. Per-run API keys are not ChatGPT OAuth JWTs.
 

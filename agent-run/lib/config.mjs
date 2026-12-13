@@ -42,6 +42,8 @@ export function loadConfig(env = process.env) {
     remoteToolCache: env.AGENT_RUN_REMOTE_TOOL_CACHE === "off" ? undefined : env.AGENT_RUN_REMOTE_TOOL_CACHE || ".cache/crabbox-tools",
     cacheDir: env.AGENT_RUN_CACHE_DIR || join(home, ".cache/agent-run"),
     stateDir: env.AGENT_RUN_STATE_DIR || join(home, ".local/state/agent-run"),
+    codexCodeModeOnly: env.AGENT_RUN_CODEX_CODE_MODE_ONLY !== "0",
+    codexDiscoveryFile: join(home, ".local/share/codex-discovery/portable.mjs"),
     piModelsFile: env.AGENT_RUN_PI_MODELS || join(home, ".pi/agent/models.json"),
     piProvider: env.AGENT_RUN_PI_PROVIDER || "clawrouter",
     // Token reference of the only OpenAI grant the per-run key may bill.
