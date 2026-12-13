@@ -112,7 +112,8 @@ async function main(argv) {
     const { values } = parseArgs({ args: argv.slice(1), options: { network: { type: "boolean" } } });
     const report = await leaseCheck(config, { network: values.network });
     console.log(JSON.stringify(report, null, 2));
-    return report.clean ? 0 : 1;
+    if (!report.clean) return 1;
+    return report.cleanup.stopped ? 0 : EXIT_INFRA;
   }
   if (argv[0] === "sweep") {
     const revoked = await sweep(config, new ClawRouterAdmin(config));

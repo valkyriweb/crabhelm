@@ -40,6 +40,9 @@ agent-run ──placement──▶ harbor-capacity-placement.mjs --kind agent
 | `queue` | broker, `--provider serve --type cpu2` | Default fleet path; the coordinator admits leases. Agents are I/O bound, so cpu2 is enough. |
 
 The broker CLI already waits up to 10 minutes for capacity. If it still fails, agent-run exits 75 and leaves the placement queue receipt. After a successful dispatch agent-run removes its own queue receipt, as `docs/capacity-placement.md` requires of the owner.
+
+Before upload, warmup must report one lease ID for the requested slug. If the caller requested a specific lease, that ID must match too. Repeated reports can agree across stdout and stderr. A missing, malformed or conflicting grant on exit zero is an infrastructure failure, not capacity evidence.
+
 `lue-kube-pool` is explicit-only (a Fleet port-forward), and the CrabboxJob queue returns only an exit code, so v1 uses neither.
 
 ## Model access from the box
@@ -79,6 +82,7 @@ Exit codes: the harness's own code; 75 queued without capacity; 3 agent-run infr
 ## Cleanup
 
 All remote work runs inside one `try/finally` with SIGINT and SIGTERM handlers: revoke the key, check that it is revoked, then `crabbox stop`.
+Use the confirmed lease ID for SSH and cleanup. If warmup never established an ID, clean up by the original slug. A conflicting release or a request still being processed cannot confirm cleanup. A clean `lease-check` with unconfirmed cleanup reports the scan result but exits 3.
 Each lease has `--idle-timeout 75m --ttl 90m`, so a lease left by a killed agent-run ends within 75 minutes.
 The idle timeout is the run budget, not a short keepalive window: on serve leases a raw SSH session closes at the lease's idle timeout even while `crabbox heartbeat` refreshes the lease (observed 2026-11-06 with a 3-minute timeout).
 Keys have no expiry in ClawRouter, so every agent-run first runs a sweep: it revokes an enabled `agentrun_*` device only when its local run lock identifies a dead process. Keys without a local ownership record may belong to another control host and are left alone.
