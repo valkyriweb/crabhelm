@@ -8,12 +8,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
-import { applianceKey, boxPackages, buildAppliance, integrityMatches } from "../lib/appliance.mjs";
+import { applianceKey, boxPackages, buildAppliance, integrityMatches, loadPins } from "../lib/appliance.mjs";
 import { ClawRouterAdmin, IN_POD_SCRIPT, newKeyName } from "../lib/clawrouter.mjs";
 import { Crabbox, sshCommand } from "../lib/crabbox.mjs";
 import { childEnv, run } from "../lib/proc.mjs";
 import { HARNESSES } from "../lib/harnesses.mjs";
-import { agentRun, applianceInstallCommand, applianceRestoreCommand, remoteApplianceCache, sweep, EXIT_INFRA, EXIT_QUEUED } from "../lib/run.mjs";
+import { agentRun, applianceInstallCommand, applianceRestoreCommand, remoteApplianceCache, remoteRunScript, sweep, EXIT_INFRA, EXIT_QUEUED } from "../lib/run.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { quote, splitWords } from "../lib/shell.mjs";
 
@@ -25,6 +25,81 @@ test("splitWords reads the quoting crabbox ssh prints", () => {
     "ssh", "-i", "/Users/x/Application Support/id", "-o", "ProxyCommand='crabbox' '--lease'", "crabbox@cbx_1",
   ]);
   for (const value of ["plain", "it's", "a b", "$HOME", "", "x'\"y"]) assert.deepEqual(splitWords(quote(value)), [value]);
+});
+
+test("Pi Autoresearch is a versioned opt-in appliance with an isolated extension and skills", () => {
+  const pins = loadPins();
+  assert.equal(pins.harnesses.pi.version, "1.5.0", "child context Pi must not change");
+  const addon = pins.harnesses["pi-autoresearch"];
+  assert.equal(addon.version, "1.7.0");
+  assert.deepEqual(addon.additionalPackages, { "pi-autoresearch": "2.0.0" });
+  const key = applianceKey(pins, "pi-autoresearch");
+  addon.additionalPackages["pi-autoresearch"] = "2.0.1";
+  assert.notEqual(applianceKey(pins, "pi-autoresearch"), key);
+  const args = { config: { piProvider: "clawrouter" }, model: "example", sessionDir: "/w/out/session", workdir: "/w" };
+  const standard = HARNESSES.pi.remoteArgv(args);
+  assert.deepEqual(standard, ["pi", "-p", "--session-dir", "/w/out/session", "--no-extensions", "--no-mcp", "--model", "clawrouter/example"]);
+  const base = "/w/appl/app/node_modules/pi-autoresearch";
+  assert.deepEqual(HARNESSES.pi.remoteArgv({ ...args, piAutoresearch: true }), [
+    ...standard.slice(0, -2), "--no-skills", "-e", base + "/extensions/pi-autoresearch/index.ts",
+    "--skill", base + "/skills/autoresearch-create", "--skill", base + "/skills/autoresearch-finalize", "--skill", base + "/skills/autoresearch-hooks",
+    ...standard.slice(-2),
+  ]);
+});
+
+test("Pi Autoresearch rejects child context, other harnesses and nonremote starts before acquisition", async () => {
+  for (const options of [
+    { harness: "pi", placement: "remote", piContextFile: "must-not-read.json" },
+    { harness: "codex", placement: "remote" }, { harness: "pi", placement: "auto" },
+  ]) {
+    await assert.rejects(agentRun({ ...options, piAutoresearch: true }), /--pi-autoresearch requires --harness pi --placement remote/);
+  }
+});
+
+test("bounded Pi workspace restore keeps prompt, attachments and outputs reachable; rejects non-bundles", () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-run-pi-workspace-"));
+  try {
+    const source = join(root, "source");
+    mkdirSync(source);
+    const git = (...args) => execFileSync("git", ["-C", source, ...args], { stdio: "pipe" });
+    git("init", "-q", "--template=");
+    writeFileSync(join(source, "scope.txt"), "committed source");
+    git("add", "--", "scope.txt");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
+    const exercise = (name, bundle) => {
+      const workdir = join(root, name);
+      mkdirSync(join(workdir, "inputs", "attach"), { recursive: true });
+      writeFileSync(join(workdir, "inputs", "prompt.md"), "probe prompt");
+      writeFileSync(join(workdir, "inputs", "attach", "notes.txt"), "fixture attachment");
+      if (bundle === true) git("bundle", "create", join(workdir, "inputs", "workspace.bundle"), "HEAD");
+      if (bundle === false) writeFileSync(join(workdir, "inputs", "workspace.bundle"), "not a git bundle");
+      const probe = "pwd; printf '%s\\n' \"$2\"; " +
+        "if [ -n \"${AGENT_RUN_ATTACH_DIR:-}\" ]; then cat \"$AGENT_RUN_ATTACH_DIR/notes.txt\"; fi; " +
+        "printf result > \"$AGENT_RUN_OUT_DIR/marker\"";
+      const script = remoteRunScript({
+        workdir, token: "test-only", env: {}, argv: ["sh", "-c", probe, "probe"],
+        promptAsArgument: true, piWorkspace: bundle !== undefined,
+      });
+      const result = spawnSync("bash", { input: script, encoding: "utf8" });
+      return { workdir, ...result };
+    };
+    const standard = exercise("standard");
+    assert.equal(standard.status, 0, standard.stderr);
+    assert.equal(standard.stdout, join(standard.workdir, "inputs") + "\nprobe prompt\n");
+    assert.equal(readFileSync(join(standard.workdir, "out", "out", "marker"), "utf8"), "result");
+    const good = exercise("good", true);
+    assert.equal(good.status, 0, good.stderr);
+    assert.equal(good.stdout, join(good.workdir, "workspace") + "\nprobe prompt\nfixture attachment");
+    assert.equal(readFileSync(join(good.workdir, "workspace", "scope.txt"), "utf8"), "committed source");
+    assert.equal(readFileSync(join(good.workdir, "out", "out", "marker"), "utf8"), "result");
+    assert.equal(execFileSync("git", ["-C", join(good.workdir, "workspace"), "remote"], { encoding: "utf8" }), "");
+    const bad = exercise("bad", false);
+    assert.notEqual(bad.status, 0);
+    assert.equal(bad.stdout, "");
+    assert.equal(existsSync(join(bad.workdir, "out", "out", "marker")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the appliance takes only the lockfile packages a linux-x64 glibc box needs", () => {

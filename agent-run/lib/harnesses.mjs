@@ -68,7 +68,7 @@ const pi = {
       PI_TELEMETRY: "0",
     };
   },
-  remoteArgv({ config, model, thinking, sessionDir, workdir, piContext }) {
+  remoteArgv({ config, model, thinking, sessionDir, workdir, piContext, piAutoresearch }) {
     const qualified = model && !model.includes("/") ? config.piProvider + "/" + model : model;
     if (piContext) return [
       "node", workdir + "/config/pi/pi-context-turn.mjs",
@@ -76,8 +76,14 @@ const pi = {
       workdir + "/config/pi", workdir + "/config/pi/context.json",
       workdir + "/inputs/prompt.md", sessionDir, qualified, thinking ?? "",
     ];
+    const autoresearch = workdir + "/appl/app/node_modules/pi-autoresearch";
     return [
       "pi", "-p", "--session-dir", sessionDir, "--no-extensions", "--no-mcp",
+      ...(piAutoresearch ? [
+        "--no-skills",
+        "-e", autoresearch + "/extensions/pi-autoresearch/index.ts",
+        ...["autoresearch-create", "autoresearch-finalize", "autoresearch-hooks"].flatMap((skill) => ["--skill", autoresearch + "/skills/" + skill]),
+      ] : []),
       ...(qualified ? ["--model", qualified] : []),
       ...(thinking ? ["--thinking", thinking] : []),
     ];

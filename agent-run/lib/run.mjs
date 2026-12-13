@@ -130,7 +130,22 @@ export async function sweep(config, admin, log = process.stderr) {
   return revoked;
 }
 
-function remoteRunScript({ workdir, token, env, argv, promptAsArgument, promptOnStdin, keyEnv = [], collect = [] }) {
+// Use only a caller-supplied, self-contained Git bundle. A fresh repository
+// has no origin, agent credentials, copied Git config or previously loaded hooks.
+function piWorkspaceShell() {
+  return [
+    'mkdir "$W/workspace"',
+    'git -C "$W/workspace" init -q --template=""',
+    'git -C "$W/workspace" config core.hooksPath /dev/null',
+    'git -C "$W/workspace" config user.name "Crabbox Autoresearch"',
+    'git -C "$W/workspace" config user.email autoresearch@example.invalid',
+    'git -C "$W/workspace" bundle verify "$W/inputs/workspace.bundle" >&2',
+    'git -C "$W/workspace" -c protocol.file.allow=always fetch -q --no-tags -- "$W/inputs/workspace.bundle" HEAD',
+    'git -C "$W/workspace" checkout -q -b autoresearch-base FETCH_HEAD',
+  ];
+}
+
+export function remoteRunScript({ workdir, token, env, argv, promptAsArgument, promptOnStdin, piWorkspace, keyEnv = [], collect = [] }) {
   const exports = Object.entries(env).map(([k, v]) => "export " + k + "=" + quote(v));
   const promptArg = promptAsArgument ? " -- \"$(cat \"$W/inputs/prompt.md\")\"" : "";
   const stdin = promptOnStdin ? " <\"$W/inputs/prompt.md\"" : " </dev/null";
@@ -141,10 +156,11 @@ function remoteRunScript({ workdir, token, env, argv, promptAsArgument, promptOn
     "mkdir -p \"$HOME\" \"$W/out/session\" \"$W/out/out\"",
     "export AGENT_RUN_OUT_DIR=\"$W/out/out\"",
     "ln -s \"$W/out/out\" \"$W/inputs/out\"",
+    ...(piWorkspace ? [...piWorkspaceShell(), 'export AGENT_RUN_ATTACH_DIR="$W/inputs/attach"'] : []),
     ...exports,
     "export CLAWROUTER_API_KEY=" + quote(token),
     ...keyEnv.map((name) => "export " + name + "=\"$CLAWROUTER_API_KEY\""),
-    "cd \"$W/inputs\"",
+    piWorkspace ? 'cd "$W/workspace"' : 'cd "$W/inputs"',
     "set +e",
     argv.map(quote).join(" ") + promptArg + stdin,
     "rc=$?",
@@ -166,7 +182,13 @@ export async function agentRun(options, deps = {}) {
   };
   const adapter = harnessAdapter(options.harness);
   const hasPiContext = options.piContextFile !== undefined;
+  if (options.piAutoresearch && (adapter.name !== "pi" || hasPiContext || options.placement !== "remote")) {
+    throw new Error("--pi-autoresearch requires --harness pi --placement remote and cannot be combined with --pi-context-file");
+  }
   if (hasPiContext && adapter.name !== "pi") throw new Error("--pi-context-file requires --harness pi");
+  const piWorkspace = options.piWorkspaceBundle !== undefined;
+  if (piWorkspace && !options.piAutoresearch) throw new Error("--pi-workspace-bundle requires --pi-autoresearch");
+  if (piWorkspace && !statSync(options.piWorkspaceBundle).isFile()) throw new Error("--pi-workspace-bundle requires a file");
   const piContext = hasPiContext ? readPiContext(options.piContextFile) : undefined;
   if (piContext && !options.model) throw new Error("--pi-context-file requires --model; no default model is inferred");
   if (piContext && options.thinking && !["off", "minimal", "low", "medium", "high", "xhigh"].includes(options.thinking)) throw new Error("Pi context transport received an unsupported thinking level");
@@ -187,6 +209,7 @@ export async function agentRun(options, deps = {}) {
   log.write("agent-run: placement=" + decision.placement + (decision.reason ? " (" + decision.reason + ")" : "") + "\n");
 
   if (decision.placement === "local") {
+    if (options.piAutoresearch) throw new Error("--pi-autoresearch requires a remote placement decision");
     if (piContext) throw new Error("Pi child context requires remote placement; caller must keep the existing local session");
     const argv = adapter.localArgv({ model: options.model, thinking: options.thinking, prompt, sessionDir: join(out, "session"), runId });
     const output = tee(join(out, "stdout.txt"), stdout);
@@ -226,8 +249,8 @@ export async function agentRun(options, deps = {}) {
 
   try {
     receipt.swept = await sweep(config, admin, log).catch((error) => ({ error: String(error.message ?? error) }));
-    const appliance = await ensureAppliance({ config, pins, harness: adapter.name, crabbox, log, runner });
-    receipt.appliance = { key: appliance.key, sha256: appliance.sha256, package: appliance.package, version: appliance.version };
+    const appliance = await ensureAppliance({ config, pins, harness: options.piAutoresearch ? "pi-autoresearch" : adapter.name, crabbox, log, runner });
+    receipt.appliance = { key: appliance.key, sha256: appliance.sha256, package: appliance.package, version: appliance.version, additionalPackages: appliance.additionalPackages };
     if (interrupted) throw new Error("interrupted");
 
     writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startedAt: receipt.startedAt }) + "\n", { mode: 0o600 });
@@ -247,6 +270,7 @@ export async function agentRun(options, deps = {}) {
     // Inputs: prompt, attachments and harness config. No key material.
     mkdirSync(join(stage, "inputs", "attach"), { recursive: true });
     writeFileSync(join(stage, "inputs", "prompt.md"), prompt);
+    if (piWorkspace) copyFileSync(options.piWorkspaceBundle, join(stage, "inputs", "workspace.bundle"));
     for (const path of options.attach ?? []) {
       if (!statSync(path).isFile()) throw new Error("--attach accepts files only: " + path);
       copyFileSync(path, join(stage, "inputs", "attach", basename(path)));
@@ -309,9 +333,9 @@ export async function agentRun(options, deps = {}) {
     const router = new URL(config.routerOrigin);
     const forward = "127.0.0.1:" + config.remotePort + ":" + router.hostname + ":" + (router.port || (router.protocol === "https:" ? 443 : 80));
     const script = remoteRunScript({
-      workdir, token: key.token,
+      workdir, token: key.token, piWorkspace,
       env: adapter.remoteEnv({ configDir: workdir + "/config", remoteBaseUrl }),
-      argv: adapter.remoteArgv({ config, model: options.model, thinking: options.thinking, sessionDir: workdir + "/out/session", runId, promptFile: workdir + "/inputs/prompt.md", remoteBaseUrl, workdir, piContext }),
+      argv: adapter.remoteArgv({ config, model: options.model, thinking: options.thinking, sessionDir: workdir + "/out/session", runId, promptFile: workdir + "/inputs/prompt.md", remoteBaseUrl, workdir, piContext, piAutoresearch: options.piAutoresearch }),
       promptAsArgument: adapter.promptAsArgument && !piContext,
       promptOnStdin: adapter.promptOnStdin,
       keyEnv: typeof adapter.keyEnv === "function" ? adapter.keyEnv({ model: options.model }) : adapter.keyEnv,

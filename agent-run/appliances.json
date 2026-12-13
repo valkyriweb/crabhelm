@@ -66,6 +66,14 @@
       "version": "1.5.0",
       "bin": "pi"
     },
+    "pi-autoresearch": {
+      "package": "@earendil-works/pi-coding-agent",
+      "version": "1.7.0",
+      "bin": "pi",
+      "additionalPackages": {
+        "pi-autoresearch": "2.0.0"
+      }
+    },
     "codex": {
       "package": "@openai/codex",
       "version": "0.167.0",
