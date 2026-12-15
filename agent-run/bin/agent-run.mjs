@@ -17,7 +17,7 @@ import { agentRun, EXIT_INFRA, placement, sweep } from "../lib/run.mjs";
 
 const USAGE = [
   "usage:",
-  "  agent-run --harness <name> --prompt-file F [--model M] [--thinking T] [--attach FILE]... [--out DIR] [--placement auto|local|remote] [--placement-decision FILE] [--pi-context-file FILE]",
+  "  agent-run --harness <name> --prompt-file F [--model M] [--thinking T] [--attach FILE]... [--out DIR] [--placement auto|local|remote] [--placement-decision FILE] [--pi-context-file FILE] [--task-id ID]",
   "  agent-run place --harness <name> [--run-id ID]",
   "  agent-run appliance build <harness>",
   "  agent-run sweep",
@@ -132,6 +132,7 @@ async function main(argv) {
       placement: { type: "string", default: "auto" },
       "placement-decision": { type: "string" },
       "pi-context-file": { type: "string" },
+      "task-id": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -140,10 +141,15 @@ async function main(argv) {
     console.error(USAGE);
     return 2;
   }
+  if (values["task-id"] !== undefined && !values["task-id"].trim()) {
+    console.error("agent-run: --task-id must be a non-empty string");
+    return 2;
+  }
   return agentRun({
     harness: values.harness, model: values.model, thinking: values.thinking,
     promptFile: values["prompt-file"], attach: values.attach, out: values.out, placement: values.placement,
     placementDecision: values["placement-decision"], piContextFile: values["pi-context-file"],
+    taskId: values["task-id"],
   }, { config });
 }
 
