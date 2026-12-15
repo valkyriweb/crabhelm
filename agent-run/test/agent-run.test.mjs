@@ -1320,3 +1320,71 @@ test("loadConfig refuses a pin to the banned rp-kube-01 donor", () => {
   assert.equal(loadConfig({ HOME: "/h", AGENT_RUN_CRABBOX_MACHINE: "lue-dl360-worker-01-donor" }).crabboxMachine, "lue-dl360-worker-01-donor");
   assert.equal(loadConfig({ HOME: "/h" }).crabboxMachine, undefined);
 });
+
+test("AGENT_RUN_OUTCOME_DIR emits matched immutable placement-outcome/v1 receipts for local and remote turns without leaking prompts", async () => {
+  const outcomeDir = mkdtempSync(join(tmpdir(), "agent-run-outcomes-"));
+  chmodSync(outcomeDir, 0o700);
+  const helper = join(outcomeDir, "fake-outcome-helper.mjs");
+  writeFileSync(helper, `
+    import { mkdirSync, writeFileSync } from "node:fs";
+    import { dirname } from "node:path";
+    import { parseArgs } from "node:util";
+    const { values } = parseArgs({ options: {
+      out: { type: "string" }, "task-id": { type: "string" }, "attempt-id": { type: "string" },
+      placement: { type: "string" }, "placed-at": { type: "string" }, "lease-id": { type: "string" },
+      "started-at": { type: "string" }, "finished-at": { type: "string" }, "workload-result": { type: "string" },
+      "proof-state": { type: "string" }, "release-state": { type: "string" }, "observed-at": { type: "string" },
+    } });
+    mkdirSync(dirname(values.out), { recursive: true, mode: 0o700 });
+    const rec = {
+      schema: "placement-outcome/v1",
+      taskId: values["task-id"],
+      attemptId: values["attempt-id"],
+      placement: values.placement,
+      placedAt: values["placed-at"],
+      brokerRunId: null,
+      leaseId: values["lease-id"] ?? null,
+      startedAt: values["started-at"] ?? null,
+      finishedAt: values["finished-at"] ?? null,
+      workloadResult: values["workload-result"] ?? null,
+      proofState: values["proof-state"] ?? null,
+      releaseState: values["release-state"] ?? null,
+      observedAt: values["observed-at"],
+    };
+    writeFileSync(values.out, JSON.stringify(rec, null, 2) + "\\n", { mode: 0o600, flag: "wx" });
+  `);
+  try {
+    const promptBody = "SECRET_PROMPT_MARKER_DO_NOT_LEAK\n";
+    const localF = remoteFixture();
+    writeFileSync(localF.options.promptFile, promptBody);
+    localF.deps.placement = async () => ({ placement: "local" });
+    localF.deps.config.outcomeDir = outcomeDir;
+    localF.deps.config.outcomeHelper = helper;
+    assert.equal(await agentRun(localF.options, localF.deps), 0);
+
+    const remoteF = remoteFixture();
+    writeFileSync(remoteF.options.promptFile, promptBody);
+    remoteF.deps.config.outcomeDir = outcomeDir;
+    remoteF.deps.config.outcomeHelper = helper;
+    assert.equal(await agentRun(remoteF.options, remoteF.deps), 0);
+
+    const files = readdirSync(outcomeDir).filter((n) => n.endsWith(".json")).sort();
+    assert.equal(files.length, 4, "2 immutable start/end files for local + 2 for remote");
+    const records = files.map((n) => JSON.parse(readFileSync(join(outcomeDir, n), "utf8")));
+    assert.equal(JSON.stringify(records).includes("SECRET_PROMPT_MARKER_DO_NOT_LEAK"), false);
+
+    const localEnd = records.find((r) => r.placement === "local" && r.workloadResult === "succeeded");
+    const remoteEnd = records.find((r) => r.placement === "remote" && r.workloadResult === "succeeded");
+    assert.ok(localEnd && remoteEnd);
+    assert.equal(localEnd.taskId, remoteEnd.taskId, "identical harness/model/thinking/prompt hash to the same taskId");
+    assert.match(localEnd.taskId, /^[0-9a-f]{64}$/);
+    assert.notEqual(localEnd.attemptId, remoteEnd.attemptId);
+    assert.equal(localEnd.releaseState, "not_applicable");
+    assert.equal(remoteEnd.releaseState, "released");
+    assert.match(remoteEnd.leaseId, /^cbx_/);
+    assert.ok(localEnd.startedAt && localEnd.finishedAt);
+    assert.ok(remoteEnd.startedAt && remoteEnd.finishedAt);
+  } finally {
+    rmSync(outcomeDir, { recursive: true, force: true });
+  }
+});

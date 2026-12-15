@@ -18,6 +18,8 @@ export function loadConfig(env = process.env) {
   if (BANNED_CRABBOX_MACHINES.includes(env.AGENT_RUN_CRABBOX_MACHINE)) throw new Error("AGENT_RUN_CRABBOX_MACHINE=" + env.AGENT_RUN_CRABBOX_MACHINE + " is banned: it is a client production host");
   return {
     placementHelper: env.AGENT_RUN_PLACEMENT || join(home, "Projects/personal/harbor/bin/harbor-capacity-placement.mjs"),
+    outcomeHelper: env.AGENT_RUN_OUTCOME_HELPER || join(home, "Projects/personal/harbor/bin/harbor-placement-outcome.mjs"),
+    outcomeDir: env.AGENT_RUN_OUTCOME_DIR || undefined,
     kubeContext: env.AGENT_RUN_KUBE_CONTEXT || "lue-kube",
     routerNamespace: env.AGENT_RUN_ROUTER_NAMESPACE || "clawrouter",
     routerDeployment: env.AGENT_RUN_ROUTER_DEPLOYMENT || "clawrouter",

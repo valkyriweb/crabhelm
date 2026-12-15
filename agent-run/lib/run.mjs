@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, copyFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -14,6 +14,40 @@ import { PI_CONTEXT_VERSION, readPiContext } from "./pi-context.mjs";
 export const EXIT_QUEUED = 75;
 export const EXIT_INFRA = 3;
 export const EXIT_REVOKE_UNPROVEN = 4;
+
+export function outcomeTaskId({ harness, model, thinking, prompt, taskId }) {
+  if (taskId !== undefined) {
+    if (typeof taskId !== "string" || !taskId.trim()) throw new Error("taskId must be a non-empty string");
+    return createHash("sha256").update(taskId.trim(), "utf8").digest("hex");
+  }
+  const promptSha = createHash("sha256").update(prompt, "utf8").digest("hex");
+  const canonical = JSON.stringify(["agent-run", harness, model ?? null, thinking ?? null, promptSha]);
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+async function emitOutcome(config, outcomeRunner, phase, fields) {
+  if (!config?.outcomeDir || !config?.outcomeHelper || !existsSync(config.outcomeHelper)) return;
+  const args = [
+    config.outcomeHelper,
+    "--out", join(config.outcomeDir, `${fields.attemptId}-${phase}.json`),
+    "--task-id", fields.taskId,
+    "--attempt-id", fields.attemptId,
+    "--placement", fields.placement,
+    "--placed-at", fields.placedAt,
+    "--observed-at", new Date().toISOString(),
+  ];
+  if (fields.leaseId) args.push("--lease-id", fields.leaseId);
+  if (fields.startedAt) args.push("--started-at", fields.startedAt);
+  if (fields.finishedAt) args.push("--finished-at", fields.finishedAt);
+  if (fields.workloadResult) args.push("--workload-result", fields.workloadResult);
+  if (fields.proofState) args.push("--proof-state", fields.proofState);
+  if (fields.releaseState) args.push("--release-state", fields.releaseState);
+  try {
+    await outcomeRunner(process.execPath, args, { timeoutMs: 10_000 });
+  } catch {
+    // Opt-in outcome receipts are best-effort and must never fail or mask a turn.
+  }
+}
 
 function readPlacementDecision(path) {
   const decision = JSON.parse(readFileSync(path, "utf8"));
@@ -183,6 +217,14 @@ export async function agentRun(options, deps = {}) {
   const decision = options.placementDecision
     ? readPlacementDecision(options.placementDecision)
     : await (deps.placement ?? placement)(config, { harness: adapter.name, runId, mode: options.placement ?? "auto" }, runner);
+  const placedAt = new Date().toISOString();
+  const taskDigest = config?.outcomeDir
+    ? outcomeTaskId({ harness: adapter.name, model: options.model, thinking: options.thinking, prompt, taskId: options.taskId })
+    : undefined;
+  const outcomeRunner = deps.outcomeRunner ?? run;
+  const recordOutcome = (phase, fields) => emitOutcome(config, outcomeRunner, phase, {
+    taskId: taskDigest, attemptId: runId, placedAt, ...fields,
+  });
   receipt.placement = decision;
   log.write("agent-run: placement=" + decision.placement + (decision.reason ? " (" + decision.reason + ")" : "") + "\n");
 
@@ -190,13 +232,23 @@ export async function agentRun(options, deps = {}) {
     if (piContext) throw new Error("Pi child context requires remote placement; caller must keep the existing local session");
     const argv = adapter.localArgv({ model: options.model, thinking: options.thinking, prompt, sessionDir: join(out, "session"), runId });
     const output = tee(join(out, "stdout.txt"), stdout);
+    const localStartedAt = new Date().toISOString();
+    await recordOutcome("start", {
+      placement: "local", startedAt: localStartedAt, workloadResult: "running", releaseState: "not_applicable",
+    });
     // Keep the foreground process group so Ctrl-C still reaches local harnesses.
     const result = await runner(argv[0], argv.slice(1), { timeoutMs: undefined, input: adapter.promptOnStdin ? prompt : undefined, stdout: output.stream, stderr: "inherit", env: childEnv(process.env, adapter.localEnv?.({ config, model: options.model, sessionDir: join(out, "session") }) ?? {}) });
     await output.done();
+    const localFinishedAt = new Date().toISOString();
     receipt.target = "local";
     receipt.exitCode = result.code;
-    receipt.finishedAt = new Date().toISOString();
+    receipt.finishedAt = localFinishedAt;
     writeReceipt();
+    const localResult = result.code === 0 ? "succeeded" : (result.signal || result.code > 128 ? "interrupted" : "failed");
+    await recordOutcome("end", {
+      placement: "local", startedAt: localStartedAt, finishedAt: localFinishedAt,
+      workloadResult: localResult, proofState: "unverified", releaseState: "not_applicable",
+    });
     return result.code;
   }
 
@@ -214,6 +266,10 @@ export async function agentRun(options, deps = {}) {
   let exitCode = EXIT_INFRA;
   let interrupted = false;
   let active;
+  let remoteStartedAt;
+  let remoteFinishedAt;
+  let remoteTimedOut = false;
+  let harnessExitCode;
   const onSignal = (signal) => {
     interrupted = true;
     log.write("agent-run: " + signal + " received; cleaning up\n");
@@ -318,12 +374,20 @@ export async function agentRun(options, deps = {}) {
       collect: adapter.remoteCollect?.({ configDir: workdir + "/config", sessionDir: workdir + "/out/session" }) ?? [],
     });
     const output = tee(join(out, "stdout.txt"), stdout);
+    remoteStartedAt = new Date().toISOString();
+    await recordOutcome("start", {
+      placement: "remote", leaseId, startedAt: remoteStartedAt,
+      workloadResult: "running", releaseState: "still_held",
+    });
     log.write("agent-run: running " + adapter.name + " on " + leaseId + "\n");
     const result = await runner("ssh", sshCommand(base, {
       options: ["-o", "ExitOnForwardFailure=yes", "-R", forward],
       remote: "bash -s",
     }), { input: script, stdout: output.stream, stderr: log, onSpawn: step });
     await output.done();
+    harnessExitCode = result.code;
+    remoteTimedOut = Boolean(result.timedOut);
+    if (!interrupted && !remoteTimedOut) remoteFinishedAt = new Date().toISOString();
     exitCode = result.code;
     receipt.exitCode = result.code;
 
@@ -387,6 +451,26 @@ export async function agentRun(options, deps = {}) {
     receipt.finishedAt = new Date().toISOString();
     receipt.exitCode = exitCode;
     writeReceipt();
+    const outcomePlacement = !receipt.target.leaseId && exitCode === EXIT_QUEUED ? "queue" : "remote";
+    const releaseState = !leaseRequested
+      ? "not_applicable"
+      : (receipt.target.cleanup?.stopped ? "released" : "unknown");
+    const workloadResult = interrupted
+      ? "interrupted"
+      : outcomePlacement === "queue"
+        ? "cancelled"
+        : remoteTimedOut
+          ? "expired"
+          : (remoteStartedAt && harnessExitCode === 0 && receipt.resultsDownloaded && exitCode === 0 ? "succeeded" : "failed");
+    await recordOutcome("end", {
+      placement: outcomePlacement,
+      leaseId: receipt.target.leaseId,
+      startedAt: remoteStartedAt,
+      finishedAt: remoteFinishedAt,
+      workloadResult,
+      proofState: remoteStartedAt ? "unverified" : "not_applicable",
+      releaseState,
+    });
   }
   return exitCode;
 }
