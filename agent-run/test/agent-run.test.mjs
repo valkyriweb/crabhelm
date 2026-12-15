@@ -1384,6 +1384,23 @@ test("AGENT_RUN_OUTCOME_DIR emits matched immutable placement-outcome/v1 receipt
     assert.match(remoteEnd.leaseId, /^cbx_/);
     assert.ok(localEnd.startedAt && localEnd.finishedAt);
     assert.ok(remoteEnd.startedAt && remoteEnd.finishedAt);
+
+    // Different attachments produce a distinct derived taskId; local exit 255 without signal is failed (not interrupted).
+    const attachA = join(outcomeDir, "a.txt");
+    writeFileSync(attachA, "attachment-alpha\n");
+    const attachF = remoteFixture();
+    writeFileSync(attachF.options.promptFile, promptBody);
+    attachF.options.attach = [attachA];
+    attachF.deps.placement = async () => ({ placement: "local" });
+    attachF.deps.runner = async () => ({ code: 255, signal: null, stdout: "", stderr: "" });
+    attachF.deps.config.outcomeDir = outcomeDir;
+    attachF.deps.config.outcomeHelper = helper;
+    assert.equal(await agentRun(attachF.options, attachF.deps), 255);
+    const afterAttach = readdirSync(outcomeDir).filter((n) => n.endsWith(".json")).map((n) => JSON.parse(readFileSync(join(outcomeDir, n), "utf8")));
+    const attachEnd = afterAttach.find((r) => r.workloadResult === "failed" && r.placement === "local");
+    assert.ok(attachEnd, "normal exit 255 without signal is classified as failed, not interrupted");
+    assert.notEqual(attachEnd.taskId, localEnd.taskId, "different attachments change derived taskId");
+    assert.equal(JSON.stringify(afterAttach).includes("attachment-alpha"), false);
   } finally {
     rmSync(outcomeDir, { recursive: true, force: true });
   }

@@ -15,13 +15,19 @@ export const EXIT_QUEUED = 75;
 export const EXIT_INFRA = 3;
 export const EXIT_REVOKE_UNPROVEN = 4;
 
-export function outcomeTaskId({ harness, model, thinking, prompt, taskId }) {
+export function outcomeTaskId({ harness, model, thinking, prompt, attach = [], taskId }) {
   if (taskId !== undefined) {
     if (typeof taskId !== "string" || !taskId.trim()) throw new Error("taskId must be a non-empty string");
     return createHash("sha256").update(taskId.trim(), "utf8").digest("hex");
   }
   const promptSha = createHash("sha256").update(prompt, "utf8").digest("hex");
-  const canonical = JSON.stringify(["agent-run", harness, model ?? null, thinking ?? null, promptSha]);
+  const attachDigests = attach
+    .map((file) => {
+      if (!statSync(file).isFile()) throw new Error("--attach accepts files only: " + file);
+      return [basename(file), createHash("sha256").update(readFileSync(file)).digest("hex")];
+    })
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+  const canonical = JSON.stringify(["agent-run", harness, model ?? null, thinking ?? null, promptSha, attachDigests]);
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
@@ -219,7 +225,7 @@ export async function agentRun(options, deps = {}) {
     : await (deps.placement ?? placement)(config, { harness: adapter.name, runId, mode: options.placement ?? "auto" }, runner);
   const placedAt = new Date().toISOString();
   const taskDigest = config?.outcomeDir
-    ? outcomeTaskId({ harness: adapter.name, model: options.model, thinking: options.thinking, prompt, taskId: options.taskId })
+    ? outcomeTaskId({ harness: adapter.name, model: options.model, thinking: options.thinking, prompt, attach: options.attach ?? [], taskId: options.taskId })
     : undefined;
   const outcomeRunner = deps.outcomeRunner ?? run;
   const recordOutcome = (phase, fields) => emitOutcome(config, outcomeRunner, phase, {
@@ -244,7 +250,7 @@ export async function agentRun(options, deps = {}) {
     receipt.exitCode = result.code;
     receipt.finishedAt = localFinishedAt;
     writeReceipt();
-    const localResult = result.code === 0 ? "succeeded" : (result.signal || result.code > 128 ? "interrupted" : "failed");
+    const localResult = result.code === 0 ? "succeeded" : (result.signal ? "interrupted" : "failed");
     await recordOutcome("end", {
       placement: "local", startedAt: localStartedAt, finishedAt: localFinishedAt,
       workloadResult: localResult, proofState: "unverified", releaseState: "not_applicable",
@@ -387,7 +393,8 @@ export async function agentRun(options, deps = {}) {
     await output.done();
     harnessExitCode = result.code;
     remoteTimedOut = Boolean(result.timedOut);
-    if (!interrupted && !remoteTimedOut) remoteFinishedAt = new Date().toISOString();
+    // SSH exit 255 indicates a transport/forwarding error before proving remote completion.
+    if (!interrupted && !remoteTimedOut && result.code !== 255) remoteFinishedAt = new Date().toISOString();
     exitCode = result.code;
     receipt.exitCode = result.code;
 
@@ -461,7 +468,9 @@ export async function agentRun(options, deps = {}) {
         ? "cancelled"
         : remoteTimedOut
           ? "expired"
-          : (remoteStartedAt && harnessExitCode === 0 && receipt.resultsDownloaded && exitCode === 0 ? "succeeded" : "failed");
+          : (remoteStartedAt && harnessExitCode === 255)
+            ? "unknown"
+            : (remoteStartedAt && harnessExitCode === 0 && receipt.resultsDownloaded && exitCode === 0 ? "succeeded" : "failed");
     await recordOutcome("end", {
       placement: outcomePlacement,
       leaseId: receipt.target.leaseId,
